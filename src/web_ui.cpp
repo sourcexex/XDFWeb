@@ -65,6 +65,7 @@ margin-bottom:14px;overflow:hidden}
 color:var(--muted);text-transform:uppercase;letter-spacing:.08em;background:rgba(255,255,255,.02)}
 .panel>.bd{padding:16px}
 .row{display:flex;gap:10px;align-items:center}
+.center{text-align:center}
 .kv{display:grid;grid-template-columns:88px 1fr;gap:8px 14px;font-size:13.5px}
 .kv .k{color:var(--muted)}
 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px}
@@ -208,14 +209,14 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
 </div>
 
 <div class="panel" id="intro"><div class="bd">
-  <p style="margin:0 0 10px">欢迎使用 XDF Web，这个设备专为 XDF 设计，但理论上任何没有禁用强制门户的学习机都可以使用，可以让你的学习机访问任何网站。
+  <p style="margin:0 0 10px">欢迎使用 XDF Web，此设备专为 XDF 设计，但理论上任何没有禁用强制门户的学习机都可以使用，可以让你的学习机访问任何网站。
   接下来需要几步设置。祝您使用愉快！</p>
   <ul class="feat">
     <li>两步完成：选 WiFi、输密码</li>
     <li>不用改设备：不装 App、不改系统设置</li>
     <li>连上后可以直接打开常用网站</li>
   </ul>
-  <button class="pri" type="button" onclick="startSetup()">开始配置</button>
+  <div class="center"><button class="pri" type="button" onclick="startSetup()">开始配置</button></div>
 </div></div>
 
 <div class="panel" id="form" style="display:none"><div class="hd">连接上游 WiFi</div><div class="bd">
@@ -239,7 +240,7 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
 <div class="panel" id="done" style="display:none"><div class="bd">
   <p style="margin:0 0 20px;font-size:20px;text-align:center">Success</p>
   <p style="margin:0 0 10px">已连接上游 WiFi，可以上网了。</p>
-  <button class="pri" onclick="location.href='/'">开始浏览</button>
+  <div class="center"><button class="pri" onclick="location.href='/'">开始浏览</button></div>
 </div></div>
 
 <footer><a href="/about">关于</a><a href="/settings">设置</a></footer>
@@ -287,7 +288,7 @@ function join(){
 function fail(m){
   $('go').disabled=false;
   $('st').textContent='';
-  $('msg').textContent='没能连上：'+m+'。检查密码，或换一个 2.4G 信号重试。';
+  $('msg').textContent='未能连接：'+m+'。检查密码，或换一个 2.4G 信号重试。';
 }
 function startSetup(){
   $('intro').style.display='none';
@@ -327,7 +328,7 @@ const char PAGE_ABOUT[] = R"HTML(<!doctype html>
 </div>
 
 <div class="panel"><div class="hd">这是什么</div><div class="bd">
-  <p style="margin:0 0 10px">XDF Web，这个设备专为 XDF 设计，但理论上任何没有禁用强制门户的学习机都可以使用，可以让你的学习机访问任何网站。
+  <p style="margin:0 0 10px">XDF Web，此设备专为 XDF 设计，但理论上任何没有禁用强制门户的学习机都可以使用，可以让你的学习机访问任何网站。
   学习机连上该设备 WiFi 后，系统会自动弹出
   “登录网络”的页面 —— 那就是入口；通过它，受限设备也能像接普通 WiFi 一样上网。</p>
   <p class="note">流量经本机转发到上游 WiFi。固件不解密、不修改网页内容，
