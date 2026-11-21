@@ -1,0 +1,7 @@
+# 统一用 LF，避免 Windows 上每次改动都产生整文件换行差异
+* text=auto eol=lf
+
+# 二进制文件
+*.bin -text
+*.jpg -text
+*.png -text
