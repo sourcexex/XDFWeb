@@ -193,7 +193,7 @@ static void handleState() {
   char buf[760];
   snprintf(buf, sizeof(buf),
            "{\"sta\":%s,\"cfg\":%s,\"ssid\":\"%s\",\"rssi\":%d,\"ap_ip\":\"%s\","
-           "\"sta_ip\":\"%s\",\"up_dns\":\"%s\",\"clients\":%d,\"uptime_min\":%lu,"
+           "\"ap_ssid\":\"%s\",\"sta_ip\":\"%s\",\"up_dns\":\"%s\",\"clients\":%d,\"uptime_min\":%lu,"
            "\"heap\":%u,\"wild\":%s,\"ht40\":%s,\"ver\":\"%s\",\"extra\":\"%s\","
            "\"dns\":{\"hij\":%lu,\"fwd\":%lu,\"ans\":%lu,\"tmo\":%lu,\"cac\":%lu}}",
            g_rt.staConnected ? "true" : "false",
@@ -201,6 +201,7 @@ static void handleState() {
            jsonEsc(g_rt.cfgSsid).c_str(),
            g_rt.staConnected ? WiFi.RSSI() : 0,
            g_rt.apIp.toString().c_str(),
+           jsonEsc(g_rt.apSsid).c_str(),
            g_rt.staConnected ? WiFi.localIP().toString().c_str() : "-",
            g_rt.staConnected ? WiFi.dnsIP(0).toString().c_str() : "-",
            WiFi.softAPgetStationNum(),
@@ -264,8 +265,21 @@ static void handleUpstream() {
   gw::beginUpstream(g_rt.cfgSsid, g_rt.cfgPass);
 }
 
-static void handleFactory() {
+/* 改热点密码：先应答再下发，否则客户端会在收到响应前被踢下线 */
+static void handleApPass() {
   if (!guard()) return;
+  if (!tokenOk()) { denyToken(); return; }
+
+  if (!store::saveApPass(server.arg("pass"))) {
+    server.send(400, "application/json",
+                "{\"ok\":0,\"err\":\"密码需要 8-63 位可打印字符\"}");
+    return;
+  }
+  server.send(200, "application/json", "{\"ok\":1}");
+  gw::reapplyAp();
+}
+
+static void handleFactory() {  if (!guard()) return;
   if (!tokenOk()) { denyToken(); return; }
 
   store::clear();
@@ -426,6 +440,7 @@ void web::start() {
   server.on("/api/log/http", handleLogHttp);
 
   server.on("/api/upstream", HTTP_POST, handleUpstream);
+  server.on("/api/apppass", HTTP_POST, handleApPass);
   server.on("/api/shortcuts", HTTP_POST, handleShortcutsSave);  // 必须早于下面的 GET 注册
   server.on("/api/shortcuts", handleShortcuts);
   server.on("/api/factory", HTTP_POST, handleFactory);

@@ -38,7 +38,7 @@ static void startConfigMode() {
 
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(g_rt.apIp, g_rt.apIp, IPAddress(255, 255, 255, 0));
-  WiFi.softAP(g_rt.apSsid.c_str(), XDF_AP_PASS, 6, false, XDF_AP_MAX_CONN);
+  WiFi.softAP(g_rt.apSsid.c_str(), g_rt.apPass.c_str(), 6, false, XDF_AP_MAX_CONN);
   delay(150);
   g_rt.apIp = WiFi.softAPIP();
   applyBandwidth();
@@ -74,7 +74,7 @@ static void startGateway() {
   esp_wifi_set_ps(WIFI_PS_NONE);   // 关省电，换吞吐和时延
 
   WiFi.softAPConfig(g_rt.apIp, g_rt.apIp, IPAddress(255, 255, 255, 0));
-  WiFi.softAP(g_rt.apSsid.c_str(), XDF_AP_PASS, 6, false, XDF_AP_MAX_CONN);
+  WiFi.softAP(g_rt.apSsid.c_str(), g_rt.apPass.c_str(), 6, false, XDF_AP_MAX_CONN);
   delay(150);
   g_rt.apIp = WiFi.softAPIP();
   applyBandwidth();
@@ -131,6 +131,12 @@ void gw::beginUpstream(const String &ssid, const String &pass) {
   g_rt.staConnecting = true;
   g_rt.staConnectAt = millis();
   Serial.printf("[NET] connecting upstream: %s\n", ssid.c_str());
+}
+
+/* 就地换热点密码：ESP-IDF 会在 set_config 后断开已连客户端 */
+void gw::reapplyAp() {
+  WiFi.softAP(g_rt.apSsid.c_str(), g_rt.apPass.c_str(), 6, false, XDF_AP_MAX_CONN);
+  Serial.println("[NET] AP password updated, clients will reconnect");
 }
 
 void gw::start() {

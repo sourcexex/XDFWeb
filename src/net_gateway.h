@@ -9,4 +9,7 @@ void loop();
 
 /* 不重启就切换到新的上游：成功后在 loop 里落到 finishUpstream */
 void beginUpstream(const String &ssid, const String &pass);
+
+/* 改完热点密码后重新下发配置（已连接的客户端会掉线） */
+void reapplyAp();
 }  // namespace gw

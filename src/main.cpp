@@ -60,7 +60,7 @@ void setup() {
   dns::start();
   web::start();
 
-  Serial.printf("[SYS] AP  : %s / %s\n", g_rt.apSsid.c_str(), XDF_AP_PASS);
+  Serial.printf("[SYS] AP  : %s / %s\n", g_rt.apSsid.c_str(), g_rt.apPass.c_str());
   Serial.printf("[SYS] URL : http://%s/\n", g_rt.apIp.toString().c_str());
   Serial.printf("[SYS] heap: %u\n", (unsigned)ESP.getFreeHeap());
 }

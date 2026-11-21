@@ -50,7 +50,8 @@
 | 开放解析器被放大攻击 | DNS 不响应非本网段来源；不实现递归放大 |
 | 明文下发上游密码 | 只在本热点内传输，属于可接受范围；不要用默认密码长期运行 |
 
-> 默认热点密码 `xdfweb123` 是公开的。长期使用建议改 `config.h` 里的 `XDF_AP_PASS`。
+> 默认热点密码 `xdfweb123` 是公开的。连上后到 **设置 → 本机热点** 改掉即可，
+> 密码存在 NVS；也可以改 `config.h` 里的 `XDF_AP_PASS` 换出厂默认值。
 
 ## 4. 页面
 
@@ -59,7 +60,7 @@
 | `/` | **基础**：居中大标题 + 地址栏 + 自定义快捷入口 + 状态；**上游没连上时顶部会出现一条红色提示和「去连接」按钮** |
 | `/welcome` | **首次使用引导**：简介 + 两步走，扫描并连接上游 WiFi |
 | `/about` | **关于**：这是什么、怎么做的、已知限制、版本号 |
-| `/settings` | **设置**：分「基础」（上游 WiFi + 快捷访问）和「高级」（系统 / DNS / 调试 / 恢复出厂）两栏 |
+| `/settings` | **设置**：分「基础」（上游 WiFi + 本机热点密码 + 快捷访问）和「高级」（系统 / DNS / 调试 / 恢复出厂）两栏 |
 | `/diag` | 设备能力（编解码/DRM）+ 测速 + DNS 自检 |
 | `/saved` | 保存后的提示页 |
 
@@ -99,6 +100,7 @@ var SEARCH='https://cn.bing.com/search?q=';
 | GET | `/api/token` | 取 CSRF token |
 | GET | `/api/scan` | 扫描 2.4G 信号（会短暂影响热点） |
 | POST | `/api/upstream` | 保存上游（需 token） |
+| POST | `/api/apppass` | 修改本机热点密码（需 token） |
 | POST | `/api/factory` | 恢复出厂（需 token） |
 | POST | `/api/debug` | 全局劫持 / 40MHz 开关（需 token） |
 | POST | `/api/selftest` | 启动异步 DNS 自检（需 token） |

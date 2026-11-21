@@ -7,6 +7,7 @@
 struct Runtime {
   IPAddress apIp{192, 168, 4, 1};
   String    apSsid;
+  String    apPass;         // 热点密码，可改，存 NVS
   String    cfgSsid;
   String    cfgPass;
   String    cfgExtra;

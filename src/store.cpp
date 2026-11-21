@@ -24,6 +24,11 @@ void store::load() {
   if (g_rt.cfgShortcuts.length() == 0) {
     g_rt.cfgShortcuts = shortcutsDefaultRaw();
   }
+
+  g_rt.apPass = prefs.getString("appass", "");
+  if (g_rt.apPass.length() < 8) {
+    g_rt.apPass = XDF_AP_PASS;
+  }
 }
 
 String store::normalizeExtra(const String &in) {
@@ -64,6 +69,7 @@ void store::clear() {
   g_rt.wildMode = false;
   g_rt.ht40     = false;
   g_rt.cfgShortcuts = shortcutsDefaultRaw();
+  g_rt.apPass   = XDF_AP_PASS;
 }
 
 void store::setWild(bool on) {
@@ -137,5 +143,19 @@ bool store::saveShortcuts(const String &raw) {
 
   g_rt.cfgShortcuts = out;
   prefs.putString("sc", out);
+  return true;
+}
+
+/* 热点密码：WPA2 规定 8-63 位可打印 ASCII；改错会被挡在门外，所以校验从严 */
+bool store::saveApPass(const String &pass) {
+  String p = pass;
+  p.trim();
+  if (p.length() < 8 || p.length() > 63) return false;
+  for (size_t i = 0; i < p.length(); i++) {
+    char c = p[i];
+    if (c < 32 || c > 126) return false;
+  }
+  g_rt.apPass = p;
+  prefs.putString("appass", p);
   return true;
 }

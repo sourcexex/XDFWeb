@@ -382,6 +382,20 @@ const char PAGE_SETTINGS[] = R"HTML(<!doctype html>
   <div class="hd">附近的 2.4G 信号</div><div id="list"></div>
 </div>
 
+<div class="panel"><div class="hd">本机热点</div><div class="bd">
+  <div class="kv" style="margin-bottom:12px">
+    <span class="k">热点名称</span><span class="mono" id="apssid">—</span>
+  </div>
+  <div class="row" style="margin-bottom:8px">
+    <input id="np1" type="password" aria-label="新热点密码" placeholder="新的热点密码（8-63 位）">
+  </div>
+  <div class="row" style="margin-bottom:10px">
+    <input id="np2" type="password" aria-label="确认新密码" placeholder="再输一遍确认">
+  </div>
+  <div class="row"><button class="pri" type="button" onclick="saveApPass()">修改热点密码</button></div>
+  <p class="note" id="apmsg">改完所有设备都要用新密码重连；忘了只能长按 BOOT 5 秒恢复出厂。</p>
+</div></div>
+
 <div class="panel"><div class="hd">快捷访问</div><div class="bd">
   <div id="sclist"></div>
   <div class="row" style="margin-top:8px">
@@ -501,6 +515,19 @@ function saveSc(){
     else{$('scmsg').textContent='保存失败：'+(j.err||'至少保留一个入口');}
   });
 }
+function saveApPass(){
+  var a=$('np1').value,b=$('np2').value;
+  if(a.length<8||a.length>63){$('apmsg').textContent='密码需要 8-63 位';return;}
+  if(a!==b){$('apmsg').textContent='两次输入不一致';return;}
+  post('/api/apppass',{pass:a}).then(function(j){
+    if(j.ok){
+      $('apmsg').textContent='已修改，请用新密码重新连接热点';
+      $('np1').value='';$('np2').value='';
+    }else{
+      $('apmsg').textContent='修改失败：'+(j.err||'参数不合法');
+    }
+  }).catch(function(){$('apmsg').textContent='修改失败：网络错误';});
+}
 function toggleWild(){
   post('/api/debug',{wild:WILD?0:1}).then(function(j){WILD=!!j.wild;render();});
 }
@@ -521,6 +548,7 @@ function render(){
   b.textContent=g.j.sta?'在线':'上游离线';
   b.className='badge '+(g.j.sta?'ok':'off');
   $('warn').style.display=g.j.cfg?'none':'';
+  $('apssid').textContent=g.j.ap_ssid||'—';
   $('wild').textContent=WILD?'已开启':'关闭';
   $('wild').className=WILD?'pri':'';
   $('ht40').textContent=HT40?'已开启':'关闭';
