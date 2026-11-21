@@ -10,6 +10,7 @@ struct Runtime {
   String    cfgSsid;
   String    cfgPass;
   String    cfgExtra;
+  String    cfgShortcuts;   // "名称\t地址\n..." 格式的快捷入口
   bool      wildMode     = false;   // 全局 DNS 劫持（排障用）
   bool      staConnected = false;
   bool      staConnecting = false;    // 正在切换到新的上游

@@ -55,6 +55,17 @@ border-bottom:1px solid var(--border);cursor:pointer;font-size:13px}
 pre{background:#010409;border:1px solid var(--border);border-radius:6px;padding:10px;margin:0;
 white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:#c9d1d9}
 .note{color:var(--muted);font-size:12px;margin:8px 0 0}
+.hero{text-align:center;padding:24px 0 18px}
+.mark{width:52px;height:52px;border-radius:14px;background:var(--accent);color:#0d1117;
+display:flex;align-items:center;justify-content:center;font-weight:700;font-size:26px;margin:0 auto 14px}
+.brand{font-size:26px;font-weight:700;letter-spacing:-.02em;margin:0 0 6px}
+.tag{color:var(--muted);font-size:13px;margin:0}
+.search{display:flex;gap:8px;margin:20px 0 14px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}
+.dot.off{background:var(--err)}
+ul.feat{margin:10px 0 16px;padding-left:18px;color:var(--muted);font-size:13px}
+ul.feat li{margin:5px 0}
+.step{color:var(--muted);font-size:12px;letter-spacing:.06em;text-transform:uppercase;margin:0 0 8px}
 footer{margin-top:16px;font-size:12px}
 footer a{margin-right:14px}
 @media (prefers-color-scheme:light){
@@ -79,30 +90,25 @@ const char PAGE_PORTAL[] = R"HTML(<!doctype html>
 <link rel="stylesheet" href="/style.css">
 </head><body>
 <div class="wrap">
-<header><span class="logo"></span><h1>XDFWeb</h1><span class="spacer"></span>
-<span class="badge" id="badge">…</span></header>
+<div class="hero">
+  <div class="mark">X</div>
+  <h1 class="brand">XDF Web</h1>
+  <p class="tag">把你的设备接到任意网页</p>
+</div>
 
-<div class="panel"><div class="bd">
-  <form class="row" onsubmit="return go(event)">
-    <input id="u" type="text" aria-label="网址或搜索词" placeholder="输入网址或搜索词"
-      autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="url">
-    <button class="pri" type="submit">打开</button>
-  </form>
-  <p class="note">流量经本机转发，可访问任意网站。</p>
-</div></div>
+<form class="search" onsubmit="return go(event)">
+  <input id="u" type="text" aria-label="网址或搜索词" placeholder="输入网址或搜索词"
+    autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="url">
+  <button class="pri" type="submit">打开</button>
+</form>
 
-<div class="panel"><div class="hd">常用</div><div class="bd grid">
-  <a href="https://m.bilibili.com/">哔哩哔哩</a>
-  <a href="https://m.baidu.com/">百度</a>
-  <a href="https://www.zhihu.com/">知乎</a>
-  <a href="https://zh.m.wikipedia.org/">维基百科</a>
-</div></div>
+<div class="grid" id="sc"></div>
 
 <div class="panel"><div class="hd">状态</div>
   <div class="bd kv" id="kv"><span class="k">读取中</span><span></span></div>
 </div>
 
-<footer><a href="/diag">诊断</a><a href="/adv">高级设置</a></footer>
+<footer><a href="/about">关于</a><a href="/diag">诊断</a><a href="/adv">高级</a></footer>
 </div>
 <script>
 function $(i){return document.getElementById(i)}
@@ -118,20 +124,30 @@ function go(e){
   location.href=v;
   return false;
 }
+function loadSc(){
+  fetch('/api/shortcuts',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    var box=$('sc');box.innerHTML='';
+    (j.raw||'').split('\n').forEach(function(line){
+      var p=line.split('\t');
+      if(p.length<2||!p[0])return;
+      var a=document.createElement('a');
+      a.href=p[1];a.textContent=p[0];
+      box.appendChild(a);
+    });
+  }).catch(function(){});
+}
 function tick(){
   fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
-    var b=$('badge');
-    b.textContent=j.sta?'在线':'上游离线';
-    b.className='badge '+(j.sta?'ok':'off');
     $('kv').innerHTML=
+      '<span class="k">上游</span><span><span class="dot'+(j.sta?'':' off')+'"></span>'+
+        esc(j.ssid||'未设置')+(j.sta?'':'（离线）')+'</span>'+
       '<span class="k">网关</span><span class="mono">'+esc(j.ap_ip)+'</span>'+
-      '<span class="k">上游</span><span>'+esc(j.ssid||'未设置')+'</span>'+
       '<span class="k">信号</span><span>'+esc(j.rssi)+' dBm</span>'+
       '<span class="k">设备</span><span>'+esc(j.clients)+' 台在线</span>'+
       '<span class="k">运行</span><span>'+esc(j.uptime_min)+' 分钟</span>';
   }).catch(function(){});
 }
-tick();setInterval(tick,10000);
+loadSc();tick();setInterval(tick,10000);
 </script>
 </body></html>)HTML";
 
@@ -145,16 +161,25 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
 <link rel="stylesheet" href="/style.css">
 </head><body>
 <div class="wrap">
-<header><span class="logo"></span><h1>欢迎使用</h1><span class="spacer"></span>
-<span class="badge" id="badge">未配置</span></header>
+<div class="hero">
+  <div class="mark">X</div>
+  <h1 class="brand">XDF Web</h1>
+  <p class="tag">ESP32 强制门户网关</p>
+</div>
 
-<div class="panel"><div class="hd">第 1 步 · 这是做什么的</div><div class="bd">
-  <p style="margin:0 0 8px">这台设备会开一个热点。你的设备连上后会自动弹出这个页面，
-  再通过你家的 WiFi 上网。</p>
-  <p class="note">需要一个能上网的 2.4GHz WiFi —— ESP32 不支持 5GHz。</p>
+<div class="panel" id="intro"><div class="bd">
+  <p style="margin:0 0 10px">这台小设备会开一个 WiFi 热点。你的设备连上之后，系统会自动弹出
+  “登录网络”的页面 —— 那就是入口。</p>
+  <ul class="feat">
+    <li>两步完成：选 WiFi、输密码</li>
+    <li>不用改设备：不装 App、不改系统设置</li>
+    <li>连上后可以直接打开常用网站</li>
+  </ul>
+  <button class="pri" type="button" onclick="startSetup()">开始配置</button>
 </div></div>
 
-<div class="panel" id="form"><div class="hd">第 2 步 · 连接上游 WiFi</div><div class="bd">
+<div class="panel" id="form" style="display:none"><div class="hd">连接上游 WiFi</div><div class="bd">
+  <p class="step">只支持 2.4GHz</p>
   <div class="row" style="margin-bottom:8px">
     <input id="ssid" aria-label="上游 SSID" placeholder="WiFi 名称"
       autocapitalize="off" autocorrect="off" spellcheck="false">
@@ -176,7 +201,7 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
   <button class="pri" onclick="location.href='/'">开始浏览</button>
 </div></div>
 
-<footer><a href="/adv">高级设置</a></footer>
+<footer><a href="/about">关于</a><a href="/adv">高级设置</a></footer>
 </div>
 <script>
 var TOKEN='';
@@ -223,10 +248,13 @@ function fail(m){
   $('st').textContent='';
   $('msg').textContent='没能连上：'+m+'。检查密码，或换一个 2.4G 信号重试。';
 }
+function startSetup(){
+  $('intro').style.display='none';
+  $('form').style.display='';
+}
 function ok(){
   $('form').style.display='none';
   $('done').style.display='';
-  var b=$('badge');b.textContent='已连接';b.className='badge ok';
 }
 function poll(n){
   fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
@@ -238,6 +266,53 @@ function poll(n){
     fail('设备没有响应');
   });
 }
+</script>
+</body></html>)HTML";
+
+/* ---------------- 关于 ---------------- */
+
+const char PAGE_ABOUT[] = R"HTML(<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>关于 · XDF Web</title>
+<link rel="stylesheet" href="/style.css">
+</head><body>
+<div class="wrap">
+<div class="hero">
+  <div class="mark">X</div>
+  <h1 class="brand">XDF Web</h1>
+  <p class="tag">ESP32 强制门户网关</p>
+  <p class="muted mono" id="ver" style="margin-top:6px"></p>
+</div>
+
+<div class="panel"><div class="hd">这是什么</div><div class="bd">
+  <p style="margin:0 0 10px">一台 ESP32 开出的热点。设备连上后，系统会自动弹出
+  “登录网络”的页面 —— 那就是入口；通过它，受限设备也能像接普通 WiFi 一样上网。</p>
+  <p class="note">流量经本机转发到上游 WiFi。固件不解密、不修改网页内容，
+  所以证书校验和视频都能正常工作。</p>
+</div></div>
+
+<div class="panel"><div class="hd">它是怎么做的</div><div class="bd kv">
+  <span class="k">门户</span><span>劫持系统探针域名，返回 302 而不是 204</span>
+  <span class="k">转发</span><span>APSTA + NAPT，HTTPS 原样透传</span>
+  <span class="k">DNS</span><span>只劫持探针域名，其余转发上游并缓存</span>
+  <span class="k">适配</span><span>新设备接入先全劫持，拿到探针域名后自动记住</span>
+</div></div>
+
+<div class="panel"><div class="hd">已知限制</div><div class="bd"><ul class="feat">
+  <li>只支持 2.4GHz 上游，5GHz 连不上</li>
+  <li>单射频收一次发一次，同一时间只适合一台设备看视频</li>
+  <li>设备本身没有 DRM 模块时，会员高清内容仍然放不了</li>
+  <li>依赖设备系统会弹门户；ROM 关掉这项功能就没法用</li>
+</ul></div></div>
+
+<footer><a href="/">返回门户</a><a href="/diag">诊断</a><a href="/adv">高级</a></footer>
+</div>
+<script>
+fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+  document.getElementById('ver').textContent='版本 '+j.ver;
+}).catch(function(){});
 </script>
 </body></html>)HTML";
 
@@ -274,6 +349,15 @@ const char PAGE_ADV[] = R"HTML(<!doctype html>
 <div class="panel"><div class="hd">系统</div><div class="bd kv" id="sys"></div></div>
 
 <div class="panel"><div class="hd">DNS</div><div class="bd kv" id="dns"></div></div>
+
+<div class="panel"><div class="hd">快捷访问</div><div class="bd">
+  <div id="sclist"></div>
+  <div class="row" style="margin-top:8px">
+    <button type="button" onclick="addSc()">添加</button>
+    <button class="pri" type="button" onclick="saveSc()">保存</button>
+  </div>
+  <p class="note" id="scmsg">名称 + 链接，最多 8 条，只接受 http(s)。</p>
+</div></div>
 
 <div class="panel"><div class="hd">调试</div><div class="bd">
   <div class="row" style="justify-content:space-between;margin-bottom:10px">
@@ -333,6 +417,48 @@ function scan(){
     });
   }).catch(function(){$('list').innerHTML='<div class="item muted">扫描失败</div>';});
 }
+var scRows=[];
+function parseSc(raw){
+  var out=[];
+  (raw||'').split('\n').forEach(function(l){
+    var p=l.split('\t');
+    if(p.length>=2&&p[0])out.push({n:p[0],u:p[1]});
+  });
+  return out;
+}
+function renderSc(){
+  var box=$('sclist');box.innerHTML='';
+  if(!scRows.length){box.innerHTML='<p class="note">还没有入口</p>';return;}
+  scRows.forEach(function(r,i){
+    var d=document.createElement('div');d.className='row';d.style.marginBottom='8px';
+    var a=document.createElement('input');a.value=r.n;a.placeholder='名称';a.style.flex='0 0 32%';
+    var b=document.createElement('input');b.value=r.u;b.placeholder='https://…';
+    var x=document.createElement('button');x.type='button';x.textContent='删';
+    a.oninput=function(){r.n=a.value;};
+    b.oninput=function(){r.u=b.value;};
+    x.onclick=function(){scRows.splice(i,1);renderSc();};
+    d.appendChild(a);d.appendChild(b);d.appendChild(x);
+    box.appendChild(d);
+  });
+}
+function loadSc(){
+  fetch('/api/shortcuts',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    scRows=parseSc(j.raw);renderSc();
+  }).catch(function(){});
+}
+function addSc(){
+  if(scRows.length>=8)return;
+  scRows.push({n:'',u:'https://'});
+  renderSc();
+}
+function saveSc(){
+  var raw=scRows.filter(function(r){return r.n.trim()&&r.u.trim();})
+    .map(function(r){return r.n.trim()+'\t'+r.u.trim();}).join('\n');
+  post('/api/shortcuts',{sc:raw}).then(function(j){
+    if(j.ok){scRows=parseSc(j.raw);renderSc();$('scmsg').textContent='已保存';}
+    else{$('scmsg').textContent='保存失败：'+(j.err||'至少保留一个入口');}
+  });
+}
 function toggleWild(){
   post('/api/debug',{wild:WILD?0:1}).then(function(j){WILD=!!j.wild;render();});
 }
@@ -383,7 +509,7 @@ function tick(){
     render();
   }).catch(function(){});
 }
-tick();setInterval(tick,5000);
+loadSc();tick();setInterval(tick,5000);
 </script>
 </body></html>)HTML";
 

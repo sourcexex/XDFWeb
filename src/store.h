@@ -18,6 +18,9 @@ void   setHt40(bool on);
 /* 自动学习到的探针域名：去重、限长、写盘 */
 bool   addProbeHost(const String &host);
 
+/* 快捷入口：规范化后写盘，至少保留一条 */
+bool   saveShortcuts(const String &raw);
+
 /* 规范化域名列表：小写、去空格、截断 */
 String normalizeExtra(const String &in);
 

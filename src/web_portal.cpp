@@ -55,6 +55,9 @@ static String jsonEsc(const String &s) {
   for (size_t i = 0; i < s.length(); i++) {
     char c = s[i];
     if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if (c == '\n') { o += F("\\n"); }
+    else if (c == '\r') { o += F("\\r"); }
+    else if (c == '\t') { o += F("\\t"); }
     else if ((uint8_t)c < 0x20) { o += ' '; }
     else o += c;
   }
@@ -161,6 +164,12 @@ static void handleDiag() {
   if (!guard()) return;
   server.sendHeader("Cache-Control", "no-store");
   server.send_P(200, "text/html; charset=utf-8", PAGE_DIAG);
+}
+
+static void handleAbout() {
+  if (!guard()) return;
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html; charset=utf-8", PAGE_ABOUT);
 }
 
 static void handleSaved() {
@@ -299,8 +308,32 @@ static void handleSelfTestStart() {
   server.send(200, "application/json", "{\"ok\":1}");
 }
 
-static void handleSelfTestResult() {
+/* 快捷入口：GET 返回当前列表，POST 覆盖保存 */
+static void handleShortcuts() {
   if (!guard()) return;
+  String j = "{\"raw\":\"";
+  j += jsonEsc(g_rt.cfgShortcuts);
+  j += "\"}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
+}
+
+static void handleShortcutsSave() {
+  if (!guard()) return;
+  if (!tokenOk()) { denyToken(); return; }
+
+  if (!store::saveShortcuts(server.arg("sc"))) {
+    server.send(400, "application/json",
+                "{\"ok\":0,\"err\":\"至少保留一个 http(s) 入口\"}");
+    return;
+  }
+  String j = "{\"ok\":1,\"raw\":\"";
+  j += jsonEsc(g_rt.cfgShortcuts);
+  j += "\"}";
+  server.send(200, "application/json", j);
+}
+
+static void handleSelfTestResult() {  if (!guard()) return;
 
   SelfTest r = dns::selfTest();
   char buf[260];
@@ -379,6 +412,7 @@ void web::start() {
   server.on("/", handleRoot);
   server.on("/welcome", handleWelcome);
   server.on("/adv", handleAdv);
+  server.on("/about", handleAbout);
   server.on("/diag", handleDiag);
   server.on("/saved", handleSaved);
   server.on("/style.css", handleCss);
@@ -391,6 +425,8 @@ void web::start() {
   server.on("/api/log/http", handleLogHttp);
 
   server.on("/api/upstream", HTTP_POST, handleUpstream);
+  server.on("/api/shortcuts", HTTP_POST, handleShortcutsSave);  // 必须早于下面的 GET 注册
+  server.on("/api/shortcuts", handleShortcuts);
   server.on("/api/factory", HTTP_POST, handleFactory);
   server.on("/api/debug", HTTP_POST, handleDebug);
   server.on("/api/selftest", HTTP_POST, handleSelfTestStart);

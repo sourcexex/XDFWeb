@@ -33,7 +33,8 @@
 | `src/main.cpp` | 启动顺序、主循环、BOOT 键恢复出厂 |
 | `src/config.h` | 全部常量（超时、容量、长度上限） |
 | `src/state.*` | 全局运行时状态、回绕安全的时间判断、重启调度 |
-| `src/store.*` | NVS 读写 + 输入校验（SSID/密码/域名长度） |
+| `src/store.*` | NVS 读写 + 输入校验（SSID/密码/域名/快捷入口） |
+| `src/shortcuts.*` | 默认快捷入口表（**想改默认值就改这里**） |
 | `src/net_gateway.*` | AP/STA/NAPT、上游掉线重连、客户端上下线 |
 | `src/dns_server.*` | 探针劫持、上游转发、播种、统计、异步自检 |
 | `src/web_portal.*` | HTTP 路由、鉴权、限流、JSON 接口 |
@@ -55,20 +56,37 @@
 
 | 路径 | 用途 |
 |---|---|
-| `/` | **基础**：地址栏 + 常用入口 + 一行状态（没配上游时自动跳 `/welcome`） |
-| `/welcome` | **首次使用引导**：两步走，扫描并连接上游 WiFi |
+| `/` | **基础**：居中大标题 + 地址栏 + 自定义快捷入口 + 状态（没配上游时自动跳 `/welcome`） |
+| `/welcome` | **首次使用引导**：简介 + 两步走，扫描并连接上游 WiFi |
+| `/about` | **关于**：这是什么、怎么做的、已知限制、版本号 |
 | `/adv` | **高级**：上游 WiFi、系统信息、DNS 统计、调试开关、恢复出厂 |
 | `/diag` | 设备能力（编解码/DRM）+ 测速 + DNS 自检 |
 | `/saved` | 保存后的提示页 |
 
 界面是 GitHub 极简风：深色为默认，跟随系统切浅色；等宽数字；1px 边框 + 6px 圆角。
-未配置上游时 `/` 直接 302 到 `/adv`，省一次点击。
+未配置上游时 `/` 直接 302 到 `/welcome`，省一次点击。
+
+### 自定义默认快捷入口
+
+默认是 **哔哩哔哩 / 抖音 / 必应**，定义在 `src/shortcuts.cpp` 的 `DEFAULTS[]` 表里：
+
+```cpp
+static const ShortcutDef DEFAULTS[] = {
+    {"哔哩哔哩", "https://m.bilibili.com/"},
+    {"抖音",     "https://www.douyin.com/"},
+    {"必应",     "https://cn.bing.com/"},
+};
+```
+
+加一行就多一个入口，改完重新编译即可。用户在 `/adv` 改过之后会写进 NVS，
+不再用这张表；恢复出厂才会回到默认值。最多 8 条，只接受 `http(s)` 链接。
 
 ## 5. 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/state` | 全部状态（JSON） |
+| GET / POST | `/api/shortcuts` | 读取 / 保存快捷入口（保存需 token） |
 | GET | `/api/token` | 取 CSRF token |
 | GET | `/api/scan` | 扫描 2.4G 信号（会短暂影响热点） |
 | POST | `/api/upstream` | 保存上游（需 token） |

@@ -2,7 +2,7 @@
 
 /* 全局常量：集中放这里，避免散落在各个模块 */
 
-#define XDF_VERSION       "0.4.0"
+#define XDF_VERSION       "0.5.0"
 #define XDF_AP_PREFIX     "XDF-Web"
 #define XDF_AP_PASS       "xdfweb123"
 
@@ -31,3 +31,8 @@
 #define XDF_PASS_MAX      64
 #define XDF_EXTRA_MAX     192
 #define XDF_HOST_MAX      96
+
+/* 快捷入口：默认值在 shortcuts.cpp，用户改过的存在 NVS */
+#define XDF_SC_MAX        8
+#define XDF_SC_NAME_MAX   16
+#define XDF_SC_URL_MAX    128

@@ -3,6 +3,7 @@
 #include <Preferences.h>
 
 #include "config.h"
+#include "shortcuts.h"
 #include "state.h"
 
 static Preferences prefs;
@@ -18,6 +19,11 @@ void store::load() {
   g_rt.cfgExtra = normalizeExtra(prefs.getString("extra", ""));
   g_rt.wildMode = prefs.getBool("wild", false);
   g_rt.ht40     = prefs.getBool("ht40", false);
+
+  g_rt.cfgShortcuts = prefs.getString("sc", "");
+  if (g_rt.cfgShortcuts.length() == 0) {
+    g_rt.cfgShortcuts = shortcutsDefaultRaw();
+  }
 }
 
 String store::normalizeExtra(const String &in) {
@@ -57,6 +63,7 @@ void store::clear() {
   g_rt.cfgExtra = "";
   g_rt.wildMode = false;
   g_rt.ht40     = false;
+  g_rt.cfgShortcuts = shortcutsDefaultRaw();
 }
 
 void store::setWild(bool on) {
@@ -69,8 +76,7 @@ void store::setHt40(bool on) {
   prefs.putBool("ht40", on);
 }
 
-bool store::addProbeHost(const String &hostIn) {
-  String h = hostIn;
+bool store::addProbeHost(const String &hostIn) {  String h = hostIn;
   h.trim();
   h.toLowerCase();
 
@@ -88,5 +94,48 @@ bool store::addProbeHost(const String &hostIn) {
   if (g_rt.cfgExtra.length()) g_rt.cfgExtra += ",";
   g_rt.cfgExtra += h;
   prefs.putString("extra", g_rt.cfgExtra);
+  return true;
+}
+
+/* 输入是不受信任的文本：逐行清洗、限量、只接受 http(s)，最后统一格式再落盘 */
+bool store::saveShortcuts(const String &raw) {
+  String out;
+  out.reserve(256);
+
+  int pos = 0;
+  uint8_t kept = 0;
+  while (pos < (int)raw.length() && kept < XDF_SC_MAX) {
+    int nl = raw.indexOf('\n', pos);
+    if (nl < 0) nl = raw.length();
+
+    String line = raw.substring(pos, nl);
+    pos = nl + 1;
+    line.trim();
+    if (line.length() == 0) continue;
+
+    int tab = line.indexOf('\t');
+    if (tab < 0) continue;
+
+    String name = line.substring(0, tab);
+    String url  = line.substring(tab + 1);
+    name.trim();
+    url.trim();
+
+    if (name.length() == 0 || url.length() == 0) continue;
+    if (url.length() > XDF_SC_URL_MAX) continue;
+    if (!url.startsWith("http://") && !url.startsWith("https://")) continue;
+    if (name.length() > XDF_SC_NAME_MAX) name = name.substring(0, XDF_SC_NAME_MAX);
+
+    if (out.length()) out += '\n';
+    out += name;
+    out += '\t';
+    out += url;
+    kept++;
+  }
+
+  if (kept == 0) return false;   // 不允许保存成空列表
+
+  g_rt.cfgShortcuts = out;
+  prefs.putString("sc", out);
   return true;
 }
