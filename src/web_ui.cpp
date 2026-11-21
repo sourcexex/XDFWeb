@@ -84,8 +84,8 @@ white-space:pre-wrap;word-break:break-all;font:12px/1.6 ui-monospace,SFMono-Regu
 ul.feat{margin:10px 0 16px;padding-left:20px;color:var(--muted);font-size:13px}
 ul.feat li{margin:6px 0}
 .step{color:var(--muted);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;margin:0 0 10px}
-.author{display:flex;align-items:center;gap:14px}
-.avatar{width:64px;height:64px;border-radius:50%;flex:none;display:block;object-fit:cover;
+.author{display:flex;align-items:center;gap:12px}
+.avatar{width:48px;height:48px;border-radius:50%;flex:none;display:block;object-fit:cover;
 border:1px solid var(--border);background:#fff}
 .aname{font-weight:600;font-size:15px;margin-bottom:2px}
 footer{margin-top:20px;font-size:12.5px;display:flex;gap:18px;justify-content:center;flex-wrap:wrap}
@@ -342,7 +342,7 @@ const char PAGE_ABOUT[] = R"HTML(<!doctype html>
 
 <div class="panel"><div class="hd">关于作者</div><div class="bd">
   <div class="author">
-    <img class="avatar" src="/logo.png" alt="Sourcex" width="64" height="64">
+    <img class="avatar" src="/logo.png" alt="Sourcex" width="48" height="48">
     <div>
       <div class="aname">Sourcex</div>
       <div class="muted mono">sourcexex@outlook.com</div>
