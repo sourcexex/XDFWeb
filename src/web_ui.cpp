@@ -16,7 +16,7 @@ const char XDF_CSS[] = R"HTML(
 --fg:#1f2328;--muted:#59636e;
 --accent:#0969da;--ok:#1a7f37;--err:#cf222e;--btn:#1f883d;
 --btn-bg:#f6f8fa;--btn-hover:#eef1f4;--btn-bh:#c3ccd6;
---grid-bg:#f6f8fa;--grid-hover:#eef1f4;
+--grid-bg:#ffffff;--grid-hover:#f6f8fa;
 --pre-bg:#f6f8fa;--pre-fg:#1f2328;--hd-bg:rgba(0,0,0,.02);
 --ph:#8a9199;--modal:rgba(0,0,0,.45);--tabs:#eef1f4}
 /* 深色：由 <html data-theme="dark"> 打开 */
