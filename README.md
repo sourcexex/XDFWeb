@@ -39,6 +39,7 @@
 | `src/dns_server.*` | 探针劫持、上游转发、播种、统计、异步自检 |
 | `src/web_portal.*` | HTTP 路由、鉴权、限流、JSON 接口 |
 | `src/web_ui.*` | 静态页面与样式（flash 里） |
+| `src/logo.*` | 作者头像字节数组（由 `tools/gen_logo.py` 从 `assets/logo.png` 生成） |
 
 ## 3. 安全模型
 

@@ -16,6 +16,7 @@
 #include "config.h"
 #include "dns_server.h"
 #include "log.h"
+#include "logo.h"
 #include "net_gateway.h"
 #include "state.h"
 #include "store.h"
@@ -183,6 +184,13 @@ static void handleCss() {
   if (!guard()) return;
   server.sendHeader("Cache-Control", "public, max-age=3600");
   server.send_P(200, "text/css; charset=utf-8", XDF_CSS);
+}
+
+/* 作者头像：直接写 flash 里的 PNG 字节 */
+static void handleLogo() {
+  if (!guard()) return;
+  server.sendHeader("Cache-Control", "public, max-age=86400");
+  server.send_P(200, "image/png", (PGM_P)LOGO_PNG, LOGO_PNG_LEN);
 }
 
 /* ---------------- JSON 接口 ---------------- */
@@ -442,6 +450,7 @@ void web::start() {
   server.on("/diag", handleDiag);
   server.on("/saved", handleSaved);
   server.on("/style.css", handleCss);
+  server.on("/logo.png", handleLogo);
 
   server.on("/api/state", handleState);
   server.on("/api/token", handleToken);
