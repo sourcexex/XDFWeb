@@ -1,82 +1,96 @@
 /*
- * 页面：基础（门户） / 高级（设置） / 诊断 / 已保存
+ * 页面：基础（门户） / 欢迎 / 关于 / 高级 / 诊断 / 已保存
  *
- * 风格走 GitHub 极简：深色底、1px 边框、6px 圆角、等宽数字，不用阴影和渐变。
- * 所有用户数据在 JS 里都要过 esc()，避免 SSID 之类的东西被当成 HTML 注入。
+ * 视觉：深色为默认、跟随系统切浅色；无 logo，靠"标题前一个空心圆点"表达连接状态
+ *      （连上是绿色，断开是红色）。所有用户数据在 JS 里都要过 esc()，
+ *      避免 SSID 之类的东西被当成 HTML 注入。
  */
 
 #include "web_ui.h"
 
 const char XDF_CSS[] = R"HTML(
-:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;
---accent:#58a6ff;--ok:#3fb950;--err:#f85149;--btn:#238636}
+:root{--bg:#0b0e14;--panel:#141a24;--panel2:#0f141c;--border:#232c3a;
+--fg:#e6edf7;--muted:#8b98ad;--accent:#58a6ff;--ok:#3fb950;--err:#f85149;
+--btn:#238636;--radius:14px;--radius-sm:10px}
 *{box-sizing:border-box}
 html,body{margin:0;padding:0}
-body{background:var(--bg);color:var(--fg);padding:0 0 32px;
-font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;
+body{min-height:100vh;padding:0 0 40px;color:var(--fg);
+background:radial-gradient(900px 480px at 50% -8%,rgba(88,166,255,.10),transparent 65%),var(--bg);
+font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;
 -webkit-text-size-adjust:100%}
-.wrap{max-width:640px;margin:0 auto;padding:0 16px}
-header{display:flex;align-items:center;gap:8px;padding:14px 0;border-bottom:1px solid var(--border);margin-bottom:16px}
-.logo{width:16px;height:16px;border-radius:4px;background:var(--accent);flex:none}
-h1{font-size:14px;font-weight:600;margin:0}
+.wrap{max-width:620px;margin:0 auto;padding:0 18px}
+header{display:flex;align-items:center;gap:8px;padding:16px 0}
+header h1{font-size:15px;font-weight:600;margin:0}
 .spacer{flex:1}
 .badge{font:12px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);
-border:1px solid var(--border);border-radius:999px;padding:4px 8px;white-space:nowrap}
-.badge.ok{color:var(--ok);border-color:#1f4d2b}
-.badge.off{color:var(--err);border-color:#5c1f1f}
-.panel{border:1px solid var(--border);border-radius:6px;background:var(--panel);margin-bottom:12px;overflow:hidden}
-.panel>.hd{padding:9px 12px;border-bottom:1px solid var(--border);font-weight:600;font-size:12px;
-color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
-.panel>.bd{padding:12px}
-.row{display:flex;gap:8px;align-items:center}
-input,select{width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:6px;
-background:var(--bg);color:var(--fg);font:inherit;font-size:15px}
-input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(88,166,255,.15)}
-button{font:inherit;font-weight:500;font-size:13px;padding:7px 12px;border-radius:6px;
-border:1px solid var(--border);background:#21262d;color:var(--fg);cursor:pointer;white-space:nowrap}
-button:hover{background:#30363d}
+border:1px solid var(--border);border-radius:999px;padding:4px 9px;white-space:nowrap}
+.badge.ok{color:var(--ok);border-color:currentColor}
+.badge.off{color:var(--err);border-color:currentColor}
+.hero{text-align:center;padding:40px 0 24px}
+.brand{font-size:30px;font-weight:700;letter-spacing:-.025em;line-height:1.2;margin:0 0 8px;
+display:flex;align-items:center;justify-content:center;gap:12px}
+.tag{color:var(--muted);font-size:13.5px;margin:0}
+.status{width:13px;height:13px;border-radius:50%;border:2px solid var(--ok);flex:none;
+box-shadow:0 0 0 4px rgba(63,185,80,.10);transition:border-color .2s,box-shadow .2s}
+.status.off{border-color:var(--err);box-shadow:0 0 0 4px rgba(248,81,73,.10)}
+.search{display:flex;gap:10px;margin:0 0 16px}
+.search input{flex:1 1 auto}
+input,select{width:100%;min-width:0;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);
+background:var(--panel2);color:var(--fg);font:inherit;font-size:16px;
+transition:border-color .15s,box-shadow .15s}
+input:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(88,166,255,.18)}
+input::placeholder{color:#5c6a7e}
+button{flex:none;font:inherit;font-weight:600;font-size:14px;padding:11px 18px;border-radius:var(--radius-sm);
+border:1px solid var(--border);background:#1b2330;color:var(--fg);cursor:pointer;white-space:nowrap;
+transition:background .15s,border-color .15s,transform .06s}
+button:hover{background:#243044;border-color:#334155}
+button:active{transform:translateY(1px)}
 button.pri{background:var(--btn);border-color:#2ea043;color:#fff}
 button.pri:hover{background:#2ea043}
 button.danger{color:var(--err)}
-button:disabled{opacity:.5}
+button:disabled{opacity:.5;cursor:default}
 a{color:var(--accent);text-decoration:none}
-.muted{color:var(--muted)}
-.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
-.kv{display:grid;grid-template-columns:88px 1fr;gap:6px 12px;font-size:13px}
+a:hover{text-decoration:underline}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+margin-bottom:14px;overflow:hidden}
+.panel>.hd{padding:11px 16px;border-bottom:1px solid var(--border);font-weight:600;font-size:11.5px;
+color:var(--muted);text-transform:uppercase;letter-spacing:.08em;background:rgba(255,255,255,.02)}
+.panel>.bd{padding:16px}
+.row{display:flex;gap:10px;align-items:center}
+.kv{display:grid;grid-template-columns:88px 1fr;gap:8px 14px;font-size:13.5px}
 .kv .k{color:var(--muted)}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.grid a{display:block;padding:10px;text-align:center;border:1px solid var(--border);
-border-radius:6px;color:var(--fg);background:#21262d}
-.grid a:hover{border-color:var(--accent)}
-.item{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;
-border-bottom:1px solid var(--border);cursor:pointer;font-size:13px}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px}
+.muted{color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
+.grid a{display:flex;align-items:center;justify-content:center;padding:15px 8px;text-align:center;
+border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--fg);background:var(--panel);
+font-weight:500;transition:border-color .15s,background .15s}
+.grid a:hover{border-color:var(--accent);background:#182031;text-decoration:none}
+.item{display:flex;justify-content:space-between;gap:10px;padding:10px 16px;
+border-bottom:1px solid var(--border);cursor:pointer;font-size:13.5px}
 .item:last-child{border-bottom:0}
-.item:hover{background:#1c2128}
-pre{background:#010409;border:1px solid var(--border);border-radius:6px;padding:10px;margin:0;
-white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:#c9d1d9}
-.note{color:var(--muted);font-size:12px;margin:8px 0 0}
-.hero{text-align:center;padding:24px 0 18px}
-.mark{width:52px;height:52px;border-radius:14px;background:var(--accent);color:#0d1117;
-display:flex;align-items:center;justify-content:center;font-weight:700;font-size:26px;margin:0 auto 14px}
-.brand{font-size:26px;font-weight:700;letter-spacing:-.02em;margin:0 0 6px}
-.tag{color:var(--muted);font-size:13px;margin:0}
-.search{display:flex;gap:8px;margin:20px 0 14px}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}
-.dot.off{background:var(--err)}
-ul.feat{margin:10px 0 16px;padding-left:18px;color:var(--muted);font-size:13px}
-ul.feat li{margin:5px 0}
-.step{color:var(--muted);font-size:12px;letter-spacing:.06em;text-transform:uppercase;margin:0 0 8px}
-footer{margin-top:16px;font-size:12px}
-footer a{margin-right:14px}
+.item:hover{background:#182031}
+pre{background:#0a0e15;border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px;margin:0;
+white-space:pre-wrap;word-break:break-all;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:#c9d1d9}
+.note{color:var(--muted);font-size:12.5px;margin:10px 0 0}
+ul.feat{margin:10px 0 16px;padding-left:20px;color:var(--muted);font-size:13px}
+ul.feat li{margin:6px 0}
+.step{color:var(--muted);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;margin:0 0 10px}
+footer{margin-top:20px;font-size:12.5px;display:flex;gap:18px;justify-content:center;flex-wrap:wrap}
+footer a{color:var(--muted)}
+footer a:hover{color:var(--accent);text-decoration:none}
 @media (prefers-color-scheme:light){
-:root{--bg:#ffffff;--panel:#f6f8fa;--border:#d0d7de;--fg:#1f2328;--muted:#656d76;
---accent:#0969da;--ok:#1a7f37;--err:#cf222e;--btn:#1f883d}
+:root{--bg:#f6f8fa;--panel:#ffffff;--panel2:#ffffff;--border:#d8dee4;--fg:#1f2328;
+--muted:#59636e;--accent:#0969da;--ok:#1a7f37;--err:#cf222e;--btn:#1f883d}
+body{background:radial-gradient(900px 480px at 50% -8%,rgba(9,105,218,.06),transparent 65%),var(--bg)}
+input,select{background:#fff}
+button{background:#f6f8fa}
+button:hover{background:#eef1f4;border-color:#c3ccd6}
+.grid a{background:#fff}
+.grid a:hover{background:#f6f8fa}
+.item:hover{background:#f6f8fa}
 pre{background:#f6f8fa;color:#1f2328}
-.grid a{background:#f6f8fa}
-button{background:#f6f8fa;color:var(--fg)}
-button:hover{background:#eaeef2}
-button.pri{color:#fff}
-.badge.ok,.badge.off{border-color:currentColor}
+.panel>.hd{background:rgba(0,0,0,.02)}
 }
 )HTML";
 
@@ -91,8 +105,7 @@ const char PAGE_PORTAL[] = R"HTML(<!doctype html>
 </head><body>
 <div class="wrap">
 <div class="hero">
-  <div class="mark">X</div>
-  <h1 class="brand">XDF Web</h1>
+  <h1 class="brand"><span class="status off" id="st"></span>XDF Web</h1>
   <p class="tag">把你的设备接到任意网页</p>
 </div>
 
@@ -138,9 +151,9 @@ function loadSc(){
 }
 function tick(){
   fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    $('st').className='status'+(j.sta?'':' off');
     $('kv').innerHTML=
-      '<span class="k">上游</span><span><span class="dot'+(j.sta?'':' off')+'"></span>'+
-        esc(j.ssid||'未设置')+(j.sta?'':'（离线）')+'</span>'+
+      '<span class="k">上游</span><span>'+esc(j.ssid||'未设置')+(j.sta?'':'（离线）')+'</span>'+
       '<span class="k">网关</span><span class="mono">'+esc(j.ap_ip)+'</span>'+
       '<span class="k">信号</span><span>'+esc(j.rssi)+' dBm</span>'+
       '<span class="k">设备</span><span>'+esc(j.clients)+' 台在线</span>'+
@@ -162,7 +175,6 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
 </head><body>
 <div class="wrap">
 <div class="hero">
-  <div class="mark">X</div>
   <h1 class="brand">XDF Web</h1>
   <p class="tag">ESP32 强制门户网关</p>
 </div>
@@ -280,7 +292,6 @@ const char PAGE_ABOUT[] = R"HTML(<!doctype html>
 </head><body>
 <div class="wrap">
 <div class="hero">
-  <div class="mark">X</div>
   <h1 class="brand">XDF Web</h1>
   <p class="tag">ESP32 强制门户网关</p>
   <p class="muted mono" id="ver" style="margin-top:6px"></p>
@@ -326,7 +337,7 @@ const char PAGE_ADV[] = R"HTML(<!doctype html>
 <link rel="stylesheet" href="/style.css">
 </head><body>
 <div class="wrap">
-<header><span class="logo"></span><h1>高级设置</h1><span class="spacer"></span>
+<header><h1>高级设置</h1><span class="spacer"></span>
 <span class="badge" id="badge">…</span></header>
 
 <p class="note" id="warn" style="display:none;color:#d29922">当前没有上游配置，填一个 WiFi 才能上网。</p>
@@ -523,7 +534,7 @@ const char PAGE_DIAG[] = R"HTML(<!doctype html>
 <link rel="stylesheet" href="/style.css">
 </head><body>
 <div class="wrap">
-<header><span class="logo"></span><h1>诊断</h1><span class="spacer"></span>
+<header><h1>诊断</h1><span class="spacer"></span>
 <span class="badge" id="badge">…</span></header>
 
 <div class="panel"><div class="hd">设备能力</div>
@@ -649,7 +660,7 @@ const char PAGE_SAVED[] = R"HTML(<!doctype html>
 <link rel="stylesheet" href="/style.css">
 </head><body>
 <div class="wrap">
-<header><span class="logo"></span><h1>XDFWeb</h1></header>
+<header><h1>XDFWeb</h1></header>
 <div class="panel"><div class="bd">
   <p style="margin:0 0 8px">已保存，设备正在重启。</p>
   <p class="note">约 20 秒后重新连接热点，系统会再次弹出门户页。</p>

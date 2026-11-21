@@ -13,9 +13,11 @@ struct ShortcutDef {
 };
 
 static const ShortcutDef DEFAULTS[] = {
+    {"Solution 论坛", "https://solution.sourcex.dpdns.org/"},
+    {"XdFopt 论坛", "https://xdf.yuelunovo.dpdns.org/"},
     {"哔哩哔哩", "https://m.bilibili.com/"},
-    {"抖音",     "https://www.douyin.com/"},
-    {"必应",     "https://cn.bing.com/"},
+    {"抖音", "https://www.douyin.com/"},
+    {"必应", "https://cn.bing.com/"},
 };
 
 static const uint8_t DEFAULT_COUNT = sizeof(DEFAULTS) / sizeof(DEFAULTS[0]);
