@@ -2,9 +2,12 @@
 
 /* 全局常量：集中放这里，避免散落在各个模块 */
 
-#define XDF_VERSION       "0.6.1"
+#define XDF_VERSION       "0.7.0"
 #define XDF_AP_PREFIX     "XDF-Web"
 #define XDF_AP_PASS       "xdfweb123"   /* 出厂默认热点密码，用户可在设置里改 */
+
+/* 串口日志级别：0=关 1=错误 2=警告 3=信息 4=调试（排障时调到 4 能看到每条请求/查询） */
+#define XDF_LOG_LEVEL     3
 
 /* 时间（毫秒） */
 #define XDF_STA_WAIT_MS   8000UL

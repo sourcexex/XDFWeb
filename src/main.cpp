@@ -19,6 +19,7 @@
 
 #include "config.h"
 #include "dns_server.h"
+#include "log.h"
 #include "net_gateway.h"
 #include "state.h"
 #include "store.h"
@@ -26,13 +27,29 @@
 
 static uint32_t lowSince = 0;
 
+/* 每 30 秒一条心跳：定位"什么时候开始不对劲"很有用 */
+static void heartbeat() {
+  static uint32_t next = 0;
+  if (!reached(next)) return;
+  next = millis() + 30000UL;
+
+  DnsStats s = dns::stats();
+  LOGI("sys", "up=%lus heap=%u min=%u sta=%d rssi=%d clients=%d dns(h=%lu f=%lu a=%lu t=%lu c=%lu)",
+       (unsigned long)(millis() / 1000),
+       (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+       g_rt.staConnected ? 1 : 0, g_rt.staConnected ? WiFi.RSSI() : 0,
+       WiFi.softAPgetStationNum(),
+       (unsigned long)s.hijack, (unsigned long)s.forward,
+       (unsigned long)s.answered, (unsigned long)s.timeout, (unsigned long)s.cached);
+}
+
 /* BOOT 键长按 5 秒恢复出厂 */
 static void factoryButton() {
   if (digitalRead(0) == LOW) {
     if (lowSince == 0) {
       lowSince = millis();
     } else if (elapsed(lowSince, 5000)) {
-      Serial.println("[SYS] factory reset by button");
+      LOGW("sys", "BOOT 键长按，恢复出厂");
       store::clear();
       delay(100);
       ESP.restart();
@@ -45,13 +62,18 @@ static void factoryButton() {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.printf("\n\n== XDFWeb %s ==\n", XDF_VERSION);
+  logBanner();
 
   g_rt.bootMs = millis();
   pinMode(0, INPUT_PULLUP);
 
   store::begin();
   store::load();
+
+  LOGI("cfg", "上游=%s 额外域名=%uB 快捷入口=%uB 热点密码=%u 位 wild=%d ht40=%d",
+       g_rt.cfgSsid.length() ? g_rt.cfgSsid.c_str() : "(未配置)",
+       (unsigned)g_rt.cfgExtra.length(), (unsigned)g_rt.cfgShortcuts.length(),
+       (unsigned)g_rt.apPass.length(), (int)g_rt.wildMode, (int)g_rt.ht40);
 
   WiFi.persistent(false);
   WiFi.setSleep(false);
@@ -60,9 +82,10 @@ void setup() {
   dns::start();
   web::start();
 
-  Serial.printf("[SYS] AP  : %s / %s\n", g_rt.apSsid.c_str(), g_rt.apPass.c_str());
-  Serial.printf("[SYS] URL : http://%s/\n", g_rt.apIp.toString().c_str());
-  Serial.printf("[SYS] heap: %u\n", (unsigned)ESP.getFreeHeap());
+  LOGI("sys", "热点=%s 密码长度=%u 门户=http://%s/ 堆=%u",
+       g_rt.apSsid.c_str(), (unsigned)g_rt.apPass.length(),
+       g_rt.apIp.toString().c_str(), (unsigned)ESP.getFreeHeap());
+  LOGI("sys", "就绪");
 }
 
 void loop() {
@@ -70,5 +93,6 @@ void loop() {
   gw::loop();
   factoryButton();
   rebootTick();
+  heartbeat();
   delay(2);
 }

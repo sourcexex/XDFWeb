@@ -15,6 +15,7 @@
 
 #include "config.h"
 #include "dns_server.h"
+#include "log.h"
 #include "net_gateway.h"
 #include "state.h"
 #include "store.h"
@@ -68,7 +69,7 @@ static String jsonEsc(const String &s) {
 static bool guard() {
   IPAddress c = server.client().remoteIP();
   if (!inApSubnet(c)) {
-    Serial.printf("[WEB] reject %s\n", c.toString().c_str());
+    LOGW("web", "拒绝非热点网段访问 %s", c.toString().c_str());
     server.send(403, "text/plain; charset=utf-8", "forbidden");
     return false;
   }
@@ -99,7 +100,7 @@ static void logHttp(const String &host, const String &uri) {
   if (httpLogCnt < XDF_HTTP_LOG_MAX) httpLogCnt++;
   httpTotal++;
 
-  Serial.printf("[HTTP] %s%s\n", host.c_str(), uri.c_str());
+  LOGD("web", "请求 %s%s", host.c_str(), uri.c_str());
 }
 
 static String logHttpText() {
@@ -258,10 +259,12 @@ static void handleUpstream() {
 
   /* 保存后不重启：运行时切上游，失败能立刻反馈 */
   if (!store::saveUpstream(server.arg("ssid"), server.arg("pass"), server.arg("extra"))) {
+    LOGW("web", "保存上游被拒：SSID/密码长度不合法");
     server.send(400, "application/json", "{\"ok\":0,\"err\":\"参数不合法\"}");
     return;
   }
   server.send(200, "application/json", "{\"ok\":1}");
+  LOGI("web", "保存上游 %s，开始连接", g_rt.cfgSsid.c_str());
   gw::beginUpstream(g_rt.cfgSsid, g_rt.cfgPass);
 }
 
@@ -273,15 +276,19 @@ static void handleApPass() {
   if (!store::saveApPass(server.arg("pass"))) {
     server.send(400, "application/json",
                 "{\"ok\":0,\"err\":\"密码需要 8-63 位可打印字符\"}");
+    LOGW("web", "改热点密码被拒：长度/字符不合法");
     return;
   }
   server.send(200, "application/json", "{\"ok\":1}");
+  LOGI("web", "热点密码已更新");
   gw::reapplyAp();
 }
 
-static void handleFactory() {  if (!guard()) return;
+static void handleFactory() {
+  if (!guard()) return;
   if (!tokenOk()) { denyToken(); return; }
 
+  LOGW("web", "收到恢复出厂请求");
   store::clear();
   server.send(200, "application/json", "{\"ok\":1}");
   rebootSoon(600);
@@ -309,6 +316,8 @@ static void handleDebug() {
            g_rt.wildMode ? "true" : "false",
            g_rt.ht40 ? "true" : "false",
            needReboot ? "true" : "false");
+  LOGI("web", "调试开关 wild=%d ht40=%d 需重启=%d",
+       (int)g_rt.wildMode, (int)g_rt.ht40, (int)needReboot);
   server.send(200, "application/json", buf);
 
   if (needReboot) rebootSoon(XDF_REBOOT_DELAY);
@@ -319,6 +328,7 @@ static void handleSelfTestStart() {
   if (!tokenOk()) { denyToken(); return; }
 
   dns::selfTestStart(server.hasArg("host") ? server.arg("host") : String("www.baidu.com"));
+  LOGI("web", "收到 DNS 自检请求");
   server.send(200, "application/json", "{\"ok\":1}");
 }
 
@@ -339,6 +349,7 @@ static void handleShortcutsSave() {
   if (!store::saveShortcuts(server.arg("sc"))) {
     server.send(400, "application/json",
                 "{\"ok\":0,\"err\":\"至少保留一个 http(s) 入口\"}");
+    LOGW("web", "保存快捷入口被拒：没有合法条目");
     return;
   }
   String j = "{\"ok\":1,\"raw\":\"";
@@ -452,7 +463,7 @@ void web::start() {
   server.onNotFound(handleNotFound);
   server.begin();
 
-  Serial.printf("[WEB] :80 up, token=%08x\n", (unsigned)s_token);
+  LOGI("web", "HTTP 服务启动，CSRF token 已生成");
 }
 
 void web::loop() {

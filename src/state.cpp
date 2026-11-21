@@ -1,5 +1,7 @@
 #include "state.h"
 
+#include "log.h"
+
 Runtime g_rt;
 
 void rebootSoon(uint32_t delayMs) {
@@ -9,7 +11,7 @@ void rebootSoon(uint32_t delayMs) {
 
 void rebootTick() {
   if (g_rt.rebootPending && reached(g_rt.rebootAt)) {
-    Serial.println("[SYS] rebooting");
+    LOGW("sys", "重启中…");
     Serial.flush();
     ESP.restart();
   }

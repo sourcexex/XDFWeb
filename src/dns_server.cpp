@@ -14,6 +14,7 @@
 #include <WiFiUdp.h>
 
 #include "config.h"
+#include "log.h"
 #include "state.h"
 #include "store.h"
 
@@ -91,7 +92,7 @@ static void logAdd(const char *name, bool hijacked) {
   logIdx = (logIdx + 1) % XDF_DNS_LOG_MAX;
   if (logCnt < XDF_DNS_LOG_MAX) logCnt++;
 
-  Serial.printf("[DNS] %s%s\n", name, hijacked ? "  [H]" : "");
+  LOGD("dns", "%s%s", name, hijacked ? "  [H]" : "");
 }
 
 String dns::logText() {
@@ -252,7 +253,7 @@ void dns::noteHttp(const IPAddress &ip, const String &host, const String &uri) {
   h.toLowerCase();
   if (!h.length()) return;
   if (store::addProbeHost(h)) {
-    Serial.printf("[DNS] learned probe host: %s\n", h.c_str());
+    LOGI("dns", "学到探针域名 %s（已写入 NVS）", h.c_str());
   }
 }
 
@@ -490,11 +491,11 @@ static void dnsTask(void *) {
   /* 绑定失败就重试，不要让 DNS 静默死掉 */
   for (;;) {
     if (sock.begin(53)) break;
-    Serial.println("[DNS] bind :53 failed, retry");
+    LOGE("dns", "绑定 :53 失败，1 秒后重试");
     delay(1000);
   }
   if (!upSock.begin(5353)) {
-    Serial.println("[DNS] bind :5353 failed");
+    LOGW("dns", "绑定 :5353 失败，上游转发可能异常");
   }
 
   static uint8_t qb[XDF_DNS_BUF];
@@ -507,8 +508,9 @@ static void dnsTask(void *) {
       int qn = buildQuery(stHost, qb, sizeof(qb), ST_TID);
       if (qn > 0) {
         upstreamSend(qb, qn, ST_TID);
-        Serial.printf("[DNS] selftest query: %s\n", stHost);
+        LOGI("dns", "自检查询 %s", stHost);
       } else {
+        LOGE("dns", "自检域名构造失败: %s", stHost);
         stState = ST_FAIL;
         stMs = millis() - stStart;
       }
@@ -548,6 +550,12 @@ static void dnsTask(void *) {
             stState = ST_FAIL;
           }
           stMs = millis() - stStart;
+          if (stState == ST_OK) {
+            LOGI("dns", "自检成功 %s -> %u.%u.%u.%u（%lu ms）", stHost,
+                 stIp[0], stIp[1], stIp[2], stIp[3], (unsigned long)stMs);
+          } else {
+            LOGW("dns", "自检失败 %s（%lu ms）", stHost, (unsigned long)stMs);
+          }
         }
         continue;
       }
@@ -581,6 +589,7 @@ static void dnsTask(void *) {
     if (stState == ST_PENDING && (now - stStart) > 3000UL) {
       stState = ST_FAIL;
       stMs = now - stStart;
+      LOGW("dns", "自检超时 %s（3 秒无应答）", stHost);
     }
 
     delay(1);
@@ -588,5 +597,6 @@ static void dnsTask(void *) {
 }
 
 void dns::start() {
+  LOGI("dns", "DNS 任务启动（:53 监听 + 上游转发），日志级别 %d", XDF_LOG_LEVEL);
   xTaskCreatePinnedToCore(dnsTask, "dns", 4096, nullptr, 2, nullptr, 0);
 }

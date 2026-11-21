@@ -6,6 +6,7 @@
 #include <esp_wifi.h>
 
 #include "config.h"
+#include "log.h"
 #include "dns_server.h"
 #include "state.h"
 #include "store.h"
@@ -28,7 +29,7 @@ static void applyBandwidth() {
   if (g_rt.cfgSsid.length() > 0) {
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
   }
-  Serial.println("[NET] bandwidth: HT40");
+  LOGI("net", "频宽设为 HT40");
 }
 
 /* 没有上游配置：纯 AP，DNS 全劫持，连上就进配置页 */
@@ -43,7 +44,7 @@ static void startConfigMode() {
   g_rt.apIp = WiFi.softAPIP();
   applyBandwidth();
 
-  Serial.println("[NET] mode=CONFIG (no upstream)");
+  LOGI("net", "模式=配置（无上游），DNS 全劫持");
 }
 
 static void startGateway() {
@@ -61,14 +62,14 @@ static void startGateway() {
     /* 上游也在 192.168.4.x 时换子网，避免和 softAP 默认网段撞车 */
     if (sip[0] == 192 && sip[1] == 168 && sip[2] == 4) {
       g_rt.apIp = IPAddress(192, 168, 5, 1);
-      Serial.println("[NET] subnet conflict, AP moved to 192.168.5.1");
+      LOGW("net", "上游与热点同网段，AP 改到 192.168.5.1");
     }
-    Serial.printf("[NET] STA ip=%s gw=%s dns=%s\n",
-                  sip.toString().c_str(),
-                  WiFi.gatewayIP().toString().c_str(),
-                  WiFi.dnsIP(0).toString().c_str());
+    LOGI("net", "上游已连 ip=%s gw=%s dns=%s",
+         sip.toString().c_str(),
+         WiFi.gatewayIP().toString().c_str(),
+         WiFi.dnsIP(0).toString().c_str());
   } else {
-    Serial.println("[NET] STA connect timeout, AP only");
+    LOGW("net", "等待上游超时，先只开热点");
   }
 
   esp_wifi_set_ps(WIFI_PS_NONE);   // 关省电，换吞吐和时延
@@ -81,21 +82,21 @@ static void startGateway() {
 
   esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
   if (ap == nullptr) {
-    Serial.println("[NET] NAPT: AP netif not found");
+    LOGE("net", "找不到 AP netif，NAPT 无法启用");
     return;
   }
   esp_err_t err = esp_netif_napt_enable(ap);
-  Serial.printf("[NET] NAPT: %d (%s)\n", (int)err, esp_err_to_name(err));
+  if (err == ESP_OK) LOGI("net", "NAPT 已启用"); else LOGE("net", "NAPT 启用失败: %d (%s)", (int)err, esp_err_to_name(err));
 }
 
 /* 连接成功后的收尾：从配置模式转成网关模式，开 NAPT，关掉全劫持 */
 static void finishUpstream() {
   IPAddress sip = WiFi.localIP();
-  Serial.printf("[NET] upstream ip=%s\n", sip.toString().c_str());
+  LOGI("net", "上游拿到 IP %s", sip.toString().c_str());
 
   /* 上游和 softAP 同网段：只能改 AP 网段，重启最省事 */
   if (sip[0] == 192 && sip[1] == 168 && sip[2] == g_rt.apIp[2]) {
-    Serial.println("[NET] subnet conflict, reboot to re-plan AP");
+    LOGW("net", "上游与热点同网段，需重启重新规划 AP 网段");
     rebootSoon(1500);
     return;
   }
@@ -106,7 +107,7 @@ static void finishUpstream() {
     esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
     if (ap != nullptr) {
       esp_err_t err = esp_netif_napt_enable(ap);
-      Serial.printf("[NET] NAPT on after upstream: %d\n", (int)err);
+      if (err == ESP_OK) LOGI("net", "NAPT 已启用"); else LOGE("net", "NAPT 启用失败 %d", (int)err);
     }
     g_rt.configMode = false;
     g_rt.wildMode = false;     // 配置模式的全局劫持必须关掉
@@ -130,16 +131,42 @@ void gw::beginUpstream(const String &ssid, const String &pass) {
   WiFi.begin(ssid.c_str(), pass.c_str());
   g_rt.staConnecting = true;
   g_rt.staConnectAt = millis();
-  Serial.printf("[NET] connecting upstream: %s\n", ssid.c_str());
+  LOGI("net", "正在连上游 %s", ssid.c_str());
 }
 
 /* 就地换热点密码：ESP-IDF 会在 set_config 后断开已连客户端 */
 void gw::reapplyAp() {
   WiFi.softAP(g_rt.apSsid.c_str(), g_rt.apPass.c_str(), 6, false, XDF_AP_MAX_CONN);
-  Serial.println("[NET] AP password updated, clients will reconnect");
+  LOGI("net", "热点密码已更新，客户端需要重连");
+}
+
+/* WiFi 事件：断连原因码是排查"连不上上游"最快的线索 */
+static void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+      LOGI("wifi", "已关联上游，等待 DHCP");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      LOGI("wifi", "上游已分配 IP: %s", WiFi.localIP().toString().c_str());
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      LOGW("wifi", "上游断开 reason=%u %s",
+           (unsigned)info.wifi_sta_disconnected.reason,
+           logWifiReason(info.wifi_sta_disconnected.reason));
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
+      LOGI("wifi", "客户端接入热点");
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
+      LOGI("wifi", "客户端离开热点");
+      break;
+    default:
+      break;
+  }
 }
 
 void gw::start() {
+  WiFi.onEvent(onWifiEvent);
   g_rt.apSsid = buildApSsid();
 
   if (g_rt.cfgSsid.length() == 0) {
@@ -157,19 +184,19 @@ void gw::loop() {
       finishUpstream();
     } else if (elapsed(g_rt.staConnectAt, 20000)) {
       g_rt.staConnecting = false;
-      Serial.println("[NET] upstream connect timeout");
+      LOGW("net", "连上游超时（20s）");
     }
   } else if (g_rt.cfgSsid.length() > 0) {
     /* 上游掉线重连 */
     if (WiFi.status() == WL_CONNECTED) {
       if (!g_rt.staConnected) {
         g_rt.staConnected = true;
-        Serial.println("[NET] STA back");
+        LOGI("net", "上游恢复");
       }
     } else {
       if (g_rt.staConnected) {
         g_rt.staConnected = false;
-        Serial.println("[NET] STA lost");
+        LOGW("net", "上游断开");
       }
       if (reached(staRetryAt)) {
         staRetryAt = millis() + XDF_STA_RETRY_MS;
@@ -181,7 +208,7 @@ void gw::loop() {
   /* 客户端全部断开后清空播种状态，重连时才会重新弹门户 */
   int now = WiFi.softAPgetStationNum();
   if (now != lastClients) {
-    Serial.printf("[AP] clients=%d\n", now);
+    LOGI("net", "在线设备 %d 台", now);
     if (now == 0) dns::clientsReset();
     lastClients = now;
   }
