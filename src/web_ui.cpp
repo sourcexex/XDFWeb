@@ -305,20 +305,28 @@ function post(u,d){
   });
 }
 function scan(){
-  $('list').innerHTML='<div class="item muted">扫描中…</div>';
-  fetch('/api/scan',{cache:'no-store'}).then(function(r){return r.json()}).then(function(a){
-    var l=$('list');l.innerHTML='';
-    if(!a||!a.length){l.innerHTML='<div class="item muted">没有扫到 2.4G 信号</div>';return;}
-    a.forEach(function(n){
+  var box=$('list');
+  box.innerHTML='<div class="item muted">扫描中…约 3-5 秒，热点可能短暂中断</div>';
+  fetch('/api/scan',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    box.innerHTML='';
+    if(!j||!j.ok){
+      box.innerHTML='<div class="item muted">'+(j&&j.err?j.err:'扫描失败')+'，请再点一次「扫描」</div>';
+      return;
+    }
+    if(!j.nets||!j.nets.length){
+      box.innerHTML='<div class="item muted">附近没扫到 2.4G 信号，也可以直接手动输入名称</div>';
+      return;
+    }
+    j.nets.forEach(function(n){
       var d=document.createElement('div');d.className='item';
-      var s=document.createElement('span');s.textContent=n.ssid||'(隐藏网络)';
+      var s=document.createElement('span');s.textContent=n.ssid||'(未命名)';
       var r=document.createElement('span');r.className='muted mono';
       r.textContent=n.rssi+' dBm'+(n.enc?' 🔒':'');
       d.appendChild(s);d.appendChild(r);
       d.onclick=function(){$('ssid').value=n.ssid;};
-      l.appendChild(d);
+      box.appendChild(d);
     });
-  }).catch(function(){$('list').innerHTML='<div class="item muted">扫描失败</div>';});
+  }).catch(function(){box.innerHTML='<div class="item muted">请求失败，请重试</div>';});
 }
 function join(){
   var ssid=$('ssid').value.trim();
@@ -589,20 +597,28 @@ function save(e){
 }
 function scan(){
   $('scanPanel').style.display='';
-  $('list').innerHTML='<div class="item muted">扫描中…</div>';
-  fetch('/api/scan',{cache:'no-store'}).then(function(r){return r.json()}).then(function(a){
-    var l=$('list');l.innerHTML='';
-    if(!a||!a.length){l.innerHTML='<div class="item muted">没有扫到信号</div>';return;}
-    a.forEach(function(n){
+  var box=$('list');
+  box.innerHTML='<div class="item muted">扫描中…约 3-5 秒，热点可能短暂中断</div>';
+  fetch('/api/scan',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    box.innerHTML='';
+    if(!j||!j.ok){
+      box.innerHTML='<div class="item muted">'+(j&&j.err?j.err:'扫描失败')+'，请再点一次「扫描」</div>';
+      return;
+    }
+    if(!j.nets||!j.nets.length){
+      box.innerHTML='<div class="item muted">附近没扫到 2.4G 信号，也可以直接手动输入名称</div>';
+      return;
+    }
+    j.nets.forEach(function(n){
       var d=document.createElement('div');d.className='item';
-      var s=document.createElement('span');s.textContent=n.ssid||'(隐藏网络)';
+      var s=document.createElement('span');s.textContent=n.ssid||'(未命名)';
       var r=document.createElement('span');r.className='muted mono';
       r.textContent=n.rssi+' dBm'+(n.enc?' 🔒':'');
       d.appendChild(s);d.appendChild(r);
       d.onclick=function(){$('ssid').value=n.ssid;};
-      l.appendChild(d);
+      box.appendChild(d);
     });
-  }).catch(function(){$('list').innerHTML='<div class="item muted">扫描失败</div>';});
+  }).catch(function(){box.innerHTML='<div class="item muted">请求失败，请重试</div>';});
 }
 var scRows=[];
 function parseSc(raw){

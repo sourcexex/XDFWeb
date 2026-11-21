@@ -39,3 +39,6 @@
 #define XDF_SC_MAX        8
 #define XDF_SC_NAME_MAX   16
 #define XDF_SC_URL_MAX    128
+
+/* WiFi 扫描：同名 SSID 去重后的上限 */
+#define XDF_SCAN_MAX      40

@@ -244,31 +244,93 @@ static void handleToken() {
   server.send(200, "application/json", buf);
 }
 
+/*
+ * 扫描 WiFi
+ *
+ * scanNetworks() 失败时返回 -1（上一轮还没结束）或 -2（驱动报错），
+ * 以前直接用 `i < n` 循环，负数时一条都不输出 —— 表现就是"什么都扫不出来"。
+ * 现在：失败重试、按 SSID 去重、按信号排序，并把错误如实带回前端。
+ */
 static void handleScan() {
   if (!guard()) return;
+
   if (scanBusy) {
-    server.send(503, "application/json", "[]");
+    server.send(200, "application/json",
+                "{\"ok\":0,\"err\":\"扫描正在进行，请稍候\",\"nets\":[]}");
     return;
   }
   scanBusy = true;
 
-  int n = WiFi.scanNetworks();
-  String j = "[";
-  for (int i = 0; i < n; i++) {
-    if (i) j += ',';
-    j += "{\"ssid\":\"";
-    j += jsonEsc(WiFi.SSID(i));
-    j += "\",\"rssi\":";
-    j += String(WiFi.RSSI(i));
-    j += ",\"enc\":";
-    j += (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "0" : "1");
-    j += '}';
+  int16_t n = -2;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt) delay(300);
+    n = WiFi.scanNetworks(false, false, false, 300);
+    if (n >= 0) break;
+    LOGW("web", "扫描失败 n=%d（第 %d 次）", (int)n, attempt + 1);
   }
-  j += ']';
-  WiFi.scanDelete();
-  server.send(200, "application/json", j);
 
+  if (n < 0) {
+    WiFi.scanDelete();
+    scanBusy = false;
+    LOGE("web", "连续 3 次扫描失败");
+    server.send(200, "application/json",
+                "{\"ok\":0,\"err\":\"扫描失败，请重试\",\"nets\":[]}");
+    return;
+  }
+
+  /* 同一个 SSID 可能有多个 AP（mesh/多频），只留信号最强的那条 */
+  static struct { String ssid; int rssi; bool enc; } hits[XDF_SCAN_MAX];
+  int hc = 0;
+
+  for (int i = 0; i < n; i++) {
+    String s = WiFi.SSID(i);
+    s.trim();
+    if (s.length() == 0) continue;          // 隐藏网络：没名字，选不了
+
+    int  r = WiFi.RSSI(i);
+    bool e = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+
+    int k = -1;
+    for (int j = 0; j < hc; j++) {
+      if (hits[j].ssid == s) { k = j; break; }
+    }
+    if (k >= 0) {
+      if (r > hits[k].rssi) { hits[k].rssi = r; hits[k].enc = e; }
+    } else if (hc < XDF_SCAN_MAX) {
+      hits[hc].ssid = s;
+      hits[hc].rssi = r;
+      hits[hc].enc  = e;
+      hc++;
+    }
+  }
+
+  /* 插入排序：信号强的排前面 */
+  for (int i = 1; i < hc; i++) {
+    for (int j = i; j > 0 && hits[j].rssi > hits[j - 1].rssi; j--) {
+      auto tmp = hits[j];
+      hits[j] = hits[j - 1];
+      hits[j - 1] = tmp;
+    }
+  }
+
+  String out = "{\"ok\":1,\"nets\":[";
+  for (int i = 0; i < hc; i++) {
+    if (i) out += ',';
+    out += "{\"ssid\":\"";
+    out += jsonEsc(hits[i].ssid);
+    out += "\",\"rssi\":";
+    out += String(hits[i].rssi);
+    out += ",\"enc\":";
+    out += (hits[i].enc ? "1" : "0");
+    out += '}';
+  }
+  out += "]}";
+
+  WiFi.scanDelete();
   scanBusy = false;
+
+  LOGI("web", "扫描完成：%d 个 AP，去重后 %d 个 SSID", (int)n, hc);
+  server.send(200, "application/json", out);
 }
 
 static void handleUpstream() {

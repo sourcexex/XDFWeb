@@ -77,6 +77,7 @@ void setup() {
 
   WiFi.persistent(false);
   WiFi.setSleep(false);
+  WiFi.setScanTimeout(8000);   // 扫描卡住时最多阻塞 8 秒，别让 Web 服务僵死
 
   gw::start();
   dns::start();
