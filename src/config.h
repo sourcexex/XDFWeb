@@ -1,0 +1,33 @@
+#pragma once
+
+/* 全局常量：集中放这里，避免散落在各个模块 */
+
+#define XDF_VERSION       "0.4.0"
+#define XDF_AP_PREFIX     "XDF-Web"
+#define XDF_AP_PASS       "xdfweb123"
+
+/* 时间（毫秒） */
+#define XDF_STA_WAIT_MS   8000UL
+#define XDF_STA_RETRY_MS  15000UL
+#define XDF_SEED_MS       20000UL
+#define XDF_REBOOT_DELAY  1200UL
+
+/* 容量 */
+#define XDF_AP_MAX_CONN   4
+#define XDF_DNS_LOG_MAX   40
+#define XDF_HTTP_LOG_MAX  24
+#define XDF_CLIENT_MAX    6
+#define XDF_SEED_MAX_Q    8
+#define XDF_PEND_MAX      10
+#define XDF_DNS_BUF       1400
+#define XDF_SPEED_CHUNK   8192
+
+/* 性能 */
+#define XDF_DNS_CACHE_MAX 24
+#define XDF_DNS_CACHE_TTL 120000UL
+
+/* 配置长度上限（同时也是输入校验的上限） */
+#define XDF_SSID_MAX      32
+#define XDF_PASS_MAX      64
+#define XDF_EXTRA_MAX     192
+#define XDF_HOST_MAX      96

@@ -1,0 +1,427 @@
+/*
+ * 页面：基础（门户） / 高级（设置） / 诊断 / 已保存
+ *
+ * 风格走 GitHub 极简：深色底、1px 边框、6px 圆角、等宽数字，不用阴影和渐变。
+ * 所有用户数据在 JS 里都要过 esc()，避免 SSID 之类的东西被当成 HTML 注入。
+ */
+
+#include "web_ui.h"
+
+const char XDF_CSS[] = R"HTML(
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;
+--accent:#58a6ff;--ok:#3fb950;--err:#f85149;--btn:#238636}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);padding:0 0 32px;
+font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;
+-webkit-text-size-adjust:100%}
+.wrap{max-width:640px;margin:0 auto;padding:0 16px}
+header{display:flex;align-items:center;gap:8px;padding:14px 0;border-bottom:1px solid var(--border);margin-bottom:16px}
+.logo{width:16px;height:16px;border-radius:4px;background:var(--accent);flex:none}
+h1{font-size:14px;font-weight:600;margin:0}
+.spacer{flex:1}
+.badge{font:12px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);
+border:1px solid var(--border);border-radius:999px;padding:4px 8px;white-space:nowrap}
+.badge.ok{color:var(--ok);border-color:#1f4d2b}
+.badge.off{color:var(--err);border-color:#5c1f1f}
+.panel{border:1px solid var(--border);border-radius:6px;background:var(--panel);margin-bottom:12px;overflow:hidden}
+.panel>.hd{padding:9px 12px;border-bottom:1px solid var(--border);font-weight:600;font-size:12px;
+color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.panel>.bd{padding:12px}
+.row{display:flex;gap:8px;align-items:center}
+input,select{width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:6px;
+background:var(--bg);color:var(--fg);font:inherit;font-size:15px}
+input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(88,166,255,.15)}
+button{font:inherit;font-weight:500;font-size:13px;padding:7px 12px;border-radius:6px;
+border:1px solid var(--border);background:#21262d;color:var(--fg);cursor:pointer;white-space:nowrap}
+button:hover{background:#30363d}
+button.pri{background:var(--btn);border-color:#2ea043;color:#fff}
+button.pri:hover{background:#2ea043}
+button.danger{color:var(--err)}
+button:disabled{opacity:.5}
+a{color:var(--accent);text-decoration:none}
+.muted{color:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+.kv{display:grid;grid-template-columns:88px 1fr;gap:6px 12px;font-size:13px}
+.kv .k{color:var(--muted)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.grid a{display:block;padding:10px;text-align:center;border:1px solid var(--border);
+border-radius:6px;color:var(--fg);background:#21262d}
+.grid a:hover{border-color:var(--accent)}
+.item{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;
+border-bottom:1px solid var(--border);cursor:pointer;font-size:13px}
+.item:last-child{border-bottom:0}
+.item:hover{background:#1c2128}
+pre{background:#010409;border:1px solid var(--border);border-radius:6px;padding:10px;margin:0;
+white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:#c9d1d9}
+.note{color:var(--muted);font-size:12px;margin:8px 0 0}
+footer{margin-top:16px;font-size:12px}
+footer a{margin-right:14px}
+@media (prefers-color-scheme:light){
+:root{--bg:#ffffff;--panel:#f6f8fa;--border:#d0d7de;--fg:#1f2328;--muted:#656d76;
+--accent:#0969da;--ok:#1a7f37;--err:#cf222e;--btn:#1f883d}
+pre{background:#f6f8fa;color:#1f2328}
+.grid a{background:#f6f8fa}
+button{background:#f6f8fa;color:var(--fg)}
+button:hover{background:#eaeef2}
+button.pri{color:#fff}
+.badge.ok,.badge.off{border-color:currentColor}
+}
+)HTML";
+
+/* ---------------- 基础：门户 ---------------- */
+
+const char PAGE_PORTAL[] = R"HTML(<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>XDFWeb</title>
+<link rel="stylesheet" href="/style.css">
+</head><body>
+<div class="wrap">
+<header><span class="logo"></span><h1>XDFWeb</h1><span class="spacer"></span>
+<span class="badge" id="badge">…</span></header>
+
+<div class="panel"><div class="bd">
+  <form class="row" onsubmit="return go(event)">
+    <input id="u" type="text" aria-label="网址或搜索词" placeholder="输入网址或搜索词"
+      autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="url">
+    <button class="pri" type="submit">打开</button>
+  </form>
+  <p class="note">流量经本机转发，可访问任意网站。</p>
+</div></div>
+
+<div class="panel"><div class="hd">常用</div><div class="bd grid">
+  <a href="https://m.bilibili.com/">哔哩哔哩</a>
+  <a href="https://m.baidu.com/">百度</a>
+  <a href="https://www.zhihu.com/">知乎</a>
+  <a href="https://zh.m.wikipedia.org/">维基百科</a>
+</div></div>
+
+<div class="panel"><div class="hd">状态</div>
+  <div class="bd kv" id="kv"><span class="k">读取中</span><span></span></div>
+</div>
+
+<footer><a href="/diag">诊断</a><a href="/adv">高级设置</a></footer>
+</div>
+<script>
+function $(i){return document.getElementById(i)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function go(e){
+  e.preventDefault();
+  var v=$('u').value.trim();
+  if(!v)return false;
+  if(!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)){
+    v=/^[\w-]+(\.[\w-]+)+([\/:?#]|$)/.test(v)?'https://'+v:'https://m.baidu.com/s?wd='+encodeURIComponent(v);
+  }
+  location.href=v;
+  return false;
+}
+function tick(){
+  fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    var b=$('badge');
+    b.textContent=j.sta?'在线':'上游离线';
+    b.className='badge '+(j.sta?'ok':'off');
+    $('kv').innerHTML=
+      '<span class="k">网关</span><span class="mono">'+esc(j.ap_ip)+'</span>'+
+      '<span class="k">上游</span><span>'+esc(j.ssid||'未设置')+'</span>'+
+      '<span class="k">信号</span><span>'+esc(j.rssi)+' dBm</span>'+
+      '<span class="k">设备</span><span>'+esc(j.clients)+' 台在线</span>'+
+      '<span class="k">运行</span><span>'+esc(j.uptime_min)+' 分钟</span>';
+  }).catch(function(){});
+}
+tick();setInterval(tick,10000);
+</script>
+</body></html>)HTML";
+
+/* ---------------- 高级：设置 ---------------- */
+
+const char PAGE_ADV[] = R"HTML(<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>高级设置 · XDFWeb</title>
+<link rel="stylesheet" href="/style.css">
+</head><body>
+<div class="wrap">
+<header><span class="logo"></span><h1>高级设置</h1><span class="spacer"></span>
+<span class="badge" id="badge">…</span></header>
+
+<p class="note" id="warn" style="display:none;color:#d29922">当前没有上游配置，填一个 WiFi 才能上网。</p>
+
+<div class="panel"><div class="hd">上游 WiFi · 2.4GHz</div><div class="bd">
+  <form onsubmit="return save(event)">
+    <div class="row" style="margin-bottom:8px"><input id="ssid" aria-label="上游 SSID" placeholder="SSID" required></div>
+    <div class="row" style="margin-bottom:8px"><input id="pass" type="password" aria-label="上游密码" placeholder="密码（开放网络留空）"></div>
+    <div class="row" style="margin-bottom:10px"><input id="extra" aria-label="额外探针域名" placeholder="额外探针域名，逗号分隔（可留空）"></div>
+    <div class="row"><button class="pri" type="submit">保存并重启</button>
+      <button type="button" onclick="scan()">扫描信号</button></div>
+  </form>
+  <p class="note" id="msg"></p>
+</div></div>
+
+<div class="panel" id="scanPanel" style="display:none">
+  <div class="hd">附近的 2.4G 信号</div><div id="list"></div>
+</div>
+
+<div class="panel"><div class="hd">系统</div><div class="bd kv" id="sys"></div></div>
+
+<div class="panel"><div class="hd">DNS</div><div class="bd kv" id="dns"></div></div>
+
+<div class="panel"><div class="hd">调试</div><div class="bd">
+  <div class="row" style="justify-content:space-between;margin-bottom:10px">
+    <span class="muted">全局 DNS 劫持（排障用，会打断 HTTPS）</span>
+    <button id="wild" onclick="toggleWild()">…</button>
+  </div>
+  <div class="row" style="justify-content:space-between;margin-bottom:10px">
+    <span class="muted">40MHz 频宽（实验性，重启生效）</span>
+    <button id="ht40" onclick="toggleHt40()">…</button>
+  </div>
+  <div class="row"><a href="/api/log/dns">DNS 日志</a><a href="/api/log/http">请求日志</a></div>
+</div></div>
+
+<div class="panel"><div class="hd">危险区</div><div class="bd">
+  <button class="danger" onclick="factory()">恢复出厂设置</button>
+  <p class="note">清除上游 WiFi 与已学习的探针域名，重启后进入配置模式。</p>
+</div></div>
+
+<footer><a href="/">返回门户</a><a href="/diag">诊断</a></footer>
+</div>
+<script>
+var TOKEN='',WILD=false,HT40=false;
+var tokenP=fetch('/api/token').then(function(r){return r.json()}).then(function(j){TOKEN=j.t;});
+function $(i){return document.getElementById(i)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function post(u,d){
+  return tokenP.then(function(){
+    d.t=TOKEN;
+    return fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams(d).toString()}).then(function(r){return r.json()});
+  });
+}
+function save(e){
+  e.preventDefault();
+  post('/api/upstream',{ssid:$('ssid').value,pass:$('pass').value,extra:$('extra').value})
+    .then(function(j){
+      if(j.ok){$('msg').textContent='已保存，设备重启中…约 20 秒后重连热点。';}
+      else{$('msg').textContent='保存失败：'+(j.err||'参数不合法');}
+    }).catch(function(){$('msg').textContent='保存失败：网络错误';});
+  return false;
+}
+function scan(){
+  $('scanPanel').style.display='';
+  $('list').innerHTML='<div class="item muted">扫描中…</div>';
+  fetch('/api/scan',{cache:'no-store'}).then(function(r){return r.json()}).then(function(a){
+    var l=$('list');l.innerHTML='';
+    if(!a||!a.length){l.innerHTML='<div class="item muted">没有扫到信号</div>';return;}
+    a.forEach(function(n){
+      var d=document.createElement('div');d.className='item';
+      var s=document.createElement('span');s.textContent=n.ssid||'(隐藏网络)';
+      var r=document.createElement('span');r.className='muted mono';
+      r.textContent=n.rssi+' dBm'+(n.enc?' 🔒':'');
+      d.appendChild(s);d.appendChild(r);
+      d.onclick=function(){$('ssid').value=n.ssid;};
+      l.appendChild(d);
+    });
+  }).catch(function(){$('list').innerHTML='<div class="item muted">扫描失败</div>';});
+}
+function toggleWild(){
+  post('/api/debug',{wild:WILD?0:1}).then(function(j){WILD=!!j.wild;render();});
+}
+function toggleHt40(){
+  post('/api/debug',{ht40:HT40?0:1}).then(function(j){
+    HT40=!!j.ht40;
+    $('msg').textContent=j.reboot?'已保存，重启中…':'已保存';
+    render();
+  });
+}
+function factory(){
+  if(!confirm('确定清除所有配置并重启？'))return;
+  post('/api/factory',{}).then(function(){$('msg').textContent='已恢复出厂，设备重启中…';});
+}
+function render(){
+  if(!g.j||!g.j.dns)return;
+  var b=$('badge');
+  b.textContent=g.j.sta?'在线':'上游离线';
+  b.className='badge '+(g.j.sta?'ok':'off');
+  $('warn').style.display=g.j.cfg?'':'none';
+  $('wild').textContent=WILD?'已开启':'关闭';
+  $('wild').className=WILD?'pri':'';
+  $('ht40').textContent=HT40?'已开启':'关闭';
+  $('ht40').className=HT40?'pri':'';
+  $('sys').innerHTML=
+    '<span class="k">版本</span><span class="mono">'+esc(g.j.ver)+'</span>'+
+    '<span class="k">网关地址</span><span class="mono">'+esc(g.j.ap_ip)+'</span>'+
+    '<span class="k">上游 SSID</span><span>'+esc(g.j.ssid||'未设置')+'</span>'+
+    '<span class="k">上游 IP</span><span class="mono">'+esc(g.j.sta_ip)+'</span>'+
+    '<span class="k">上游 DNS</span><span class="mono">'+esc(g.j.up_dns)+'</span>'+
+    '<span class="k">在线设备</span><span>'+esc(g.j.clients)+' 台</span>'+
+    '<span class="k">运行时长</span><span>'+esc(g.j.uptime_min)+' 分钟</span>'+
+    '<span class="k">可用内存</span><span>'+esc(g.j.heap)+' KB</span>';
+  $('dns').innerHTML=
+    '<span class="k">劫持</span><span>'+esc(g.j.dns.hij)+' 条</span>'+
+    '<span class="k">转发</span><span>'+esc(g.j.dns.fwd)+' 条</span>'+
+    '<span class="k">应答</span><span>'+esc(g.j.dns.ans)+' 条</span>'+
+    '<span class="k">缓存命中</span><span>'+esc(g.j.dns.cac)+' 条</span>'+
+    '<span class="k">超时</span><span>'+esc(g.j.dns.tmo)+' 条</span>'+
+    '<span class="k">额外域名</span><span class="mono">'+esc(g.j.extra||'—')+'</span>';
+}
+var g={j:{}};
+function tick(){
+  fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    g.j=j;WILD=!!j.wild;HT40=!!j.ht40;
+    if(!$('ssid').value)$('ssid').value=j.ssid||'';
+    if(!$('extra').value)$('extra').value=j.extra||'';
+    render();
+  }).catch(function(){});
+}
+tick();setInterval(tick,5000);
+</script>
+</body></html>)HTML";
+
+/* ---------------- 诊断 ---------------- */
+
+const char PAGE_DIAG[] = R"HTML(<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>诊断 · XDFWeb</title>
+<link rel="stylesheet" href="/style.css">
+</head><body>
+<div class="wrap">
+<header><span class="logo"></span><h1>诊断</h1><span class="spacer"></span>
+<span class="badge" id="badge">…</span></header>
+
+<div class="panel"><div class="hd">设备能力</div>
+  <div class="bd"><pre id="cap">检测中…</pre></div>
+</div>
+
+<div class="panel"><div class="hd">吞吐 · 服务器路径</div><div class="bd">
+  <div class="row"><button class="pri" onclick="speed()">测速 2 MB</button>
+    <span class="muted mono" id="sp"></span></div>
+  <p class="note">测的是「ESP32 当服务器」这条路径，受 lwIP 发送窗口限制（约 2.7 Mbps）。
+  它不代表你上网的速度，别拿它当上限。</p>
+</div></div>
+
+<div class="panel"><div class="hd">吞吐 · 真实转发路径</div><div class="bd">
+  <div class="row"><button class="pri" onclick="nat()">下载 4 × 1 MB</button>
+    <span class="muted mono" id="nt"></span></div>
+  <p class="note">从公网 CDN 下载，量的是「设备 ↔ 网关 ↔ 上游」端到端吞吐，这才是看视频的真实带宽。
+  失败多半是源站被墙或不允许跨域，换 NATURL 里的地址即可。</p>
+</div></div>
+
+<div class="panel"><div class="hd">DNS 自检</div><div class="bd">
+  <div class="row"><button onclick="dnsTest()">运行</button>
+    <span class="muted mono" id="st"></span></div>
+  <div class="kv" id="dout" style="margin-top:10px"></div>
+</div></div>
+
+<footer><a href="/">返回门户</a><a href="/adv">高级设置</a></footer>
+</div>
+<script>
+function $(i){return document.getElementById(i)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+var TOKEN='';
+var tokenP=fetch('/api/token').then(function(r){return r.json()}).then(function(j){TOKEN=j.t;});
+
+var out=[];
+function flush(){$('cap').textContent=out.join('\n');}
+function push(s){out.push(s);flush();}
+push('UA: '+navigator.userAgent);
+push('视口: '+innerWidth+'x'+innerHeight+' @'+devicePixelRatio);
+var cands=[
+ 'video/mp4; codecs="avc1.42E01E"',
+ 'video/mp4; codecs="avc1.640028"',
+ 'video/mp4; codecs="hvc1.1.6.L93.B0"',
+ 'video/mp4; codecs="av01.0.05M.08"',
+ 'video/webm; codecs="vp9"',
+ 'audio/mp4; codecs="mp4a.40.2"'
+];
+var ms=window.MediaSource;
+cands.forEach(function(c){
+  var ok=false;
+  try{ok=!!(ms&&MediaSource.isTypeSupported(c));}catch(e){}
+  push((ok?'[OK] ':'[--] ')+c);
+});
+if(navigator.requestMediaKeySystemAccess){
+  navigator.requestMediaKeySystemAccess('com.widevine.alpha',[{
+    initDataTypes:['cenc'],
+    videoCapabilities:[{contentType:'video/mp4; codecs="avc1.42E01E"'}]
+  }]).then(function(a){push('[OK] Widevine: '+a.keySystem);},
+          function(e){push('[--] Widevine: '+e.name);});
+}else{
+  push('[--] EME 不可用（DRM 站点无法播放）');
+}
+
+function speed(){
+  var sp=$('sp');sp.textContent='测试中…';
+  var t0=performance.now();
+  fetch('/speed?kb=2048&r='+Math.random(),{cache:'no-store'})
+    .then(function(r){return r.arrayBuffer();})
+    .then(function(b){
+      var dt=(performance.now()-t0)/1000;
+      if(!b.byteLength){sp.textContent='响应为空';return;}
+      var kbs=b.byteLength/1024/dt,mbps=kbs*8/1024;
+      var hint=mbps<2?'只够文字/480P':(mbps<4?'480P 稳，720P 勉强':(mbps<8?'720P 可用':'1080P 可试'));
+      sp.textContent=mbps.toFixed(1)+' Mbps / '+kbs.toFixed(0)+' KB/s（'+hint+'）';
+    }).catch(function(e){sp.textContent='失败: '+e;});
+}
+
+var NATURL='https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+function nat(){
+  var el=$('nt');el.textContent='下载中…';
+  var t0=performance.now(),bytes=0,n=0;
+  function one(){
+    return fetch(NATURL+'?r='+Math.random(),{cache:'no-store'})
+      .then(function(r){return r.arrayBuffer()})
+      .then(function(b){bytes+=b.byteLength;if(++n<4)return one();});
+  }
+  one().then(function(){
+    var dt=(performance.now()-t0)/1000;
+    el.textContent=(bytes*8/1048576/dt).toFixed(1)+' Mbps（'+
+      (bytes/1048576).toFixed(1)+' MB / '+dt.toFixed(1)+'s）';
+  }).catch(function(e){el.textContent='失败：'+((e&&e.message)||e);});
+}
+
+function dnsTest(){  $('st').textContent='测试中…';
+  tokenP.then(function(){
+    var d={t:TOKEN};
+    return fetch('/api/selftest',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams(d).toString()}).then(function(){poll(0);});
+  });
+  function poll(n){
+    fetch('/api/selftest/result',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+      if(j.state===1&&n<20){setTimeout(function(){poll(n+1)},400);return;}
+      var name={0:'未开始',1:'超时',2:'成功',3:'失败'}[j.state]||'?';
+      $('st').textContent='';
+      $('dout').innerHTML=
+        '<span class="k">结果</span><span>'+esc(name)+'</span>'+
+        '<span class="k">目标</span><span class="mono">'+esc(j.ip)+'</span>'+
+        '<span class="k">耗时</span><span>'+esc(j.ms)+' ms</span>';
+    });
+  }
+}
+</script>
+</body></html>)HTML";
+
+/* ---------------- 已保存 ---------------- */
+
+const char PAGE_SAVED[] = R"HTML(<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>已保存 · XDFWeb</title>
+<link rel="stylesheet" href="/style.css">
+</head><body>
+<div class="wrap">
+<header><span class="logo"></span><h1>XDFWeb</h1></header>
+<div class="panel"><div class="bd">
+  <p style="margin:0 0 8px">已保存，设备正在重启。</p>
+  <p class="note">约 20 秒后重新连接热点，系统会再次弹出门户页。</p>
+</div></div>
+<footer><a href="/">返回门户</a></footer>
+</div>
+</body></html>)HTML";

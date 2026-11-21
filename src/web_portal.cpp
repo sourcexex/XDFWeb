@@ -1,0 +1,404 @@
+/*
+ * HTTP 层
+ *
+ * 安全约定（这几条是这次加固的重点）：
+ *  1) 只接受本热点网段的客户端 —— 上游局域网访问不到这些接口
+ *  2) 所有改状态的操作都是 POST 且必须带 CSRF token —— 普通网页无法伪造
+ *  3) 所有用户数据进 HTML/JSON 前先转义 —— SSID 里写 <script> 也不会执行
+ *  4) 探针请求一律 302 到门户，且永远不返回 204
+ */
+
+#include "web_portal.h"
+
+#include <WebServer.h>
+#include <WiFi.h>
+
+#include "config.h"
+#include "dns_server.h"
+#include "state.h"
+#include "store.h"
+#include "web_ui.h"
+
+static WebServer server(80);
+static uint32_t  s_token = 0;
+
+static String  httpLog[XDF_HTTP_LOG_MAX];
+static uint8_t httpLogIdx = 0, httpLogCnt = 0;
+static uint32_t httpTotal = 0;
+
+static uint8_t speedBuf[XDF_SPEED_CHUNK];
+static bool    scanBusy = false;
+
+/* ---------------- 工具 ---------------- */
+
+static String htmlEsc(const String &s) {
+  String o;
+  o.reserve(s.length() + 8);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    switch (c) {
+      case '&': o += F("&amp;"); break;
+      case '<': o += F("&lt;"); break;
+      case '>': o += F("&gt;"); break;
+      case '"': o += F("&quot;"); break;
+      case '\'': o += F("&#39;"); break;
+      default: o += c;
+    }
+  }
+  return o;
+}
+
+static String jsonEsc(const String &s) {
+  String o;
+  o.reserve(s.length() + 8);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((uint8_t)c < 0x20) { o += ' '; }
+    else o += c;
+  }
+  return o;
+}
+
+/* 只服务本热点网段：防止上游局域网把这里当公共 API */
+static bool guard() {
+  IPAddress c = server.client().remoteIP();
+  if (!inApSubnet(c)) {
+    Serial.printf("[WEB] reject %s\n", c.toString().c_str());
+    server.send(403, "text/plain; charset=utf-8", "forbidden");
+    return false;
+  }
+  server.client().setNoDelay(true);   // 门户页都是小包，别让 Nagle 攒
+  return true;
+}
+
+static bool tokenOk() {
+  if (!server.hasArg("t")) return false;
+  String t = server.arg("t");
+  return strtoul(t.c_str(), nullptr, 16) == s_token;
+}
+
+static void denyToken() {
+  server.send(403, "application/json", "{\"ok\":0,\"err\":\"token\"}");
+}
+
+static void logHttp(const String &host, const String &uri) {
+  String e;
+  e.reserve(host.length() + uri.length() + 12);
+  e += (millis() / 1000UL);
+  e += "s ";
+  e += host;
+  e += uri;
+
+  httpLog[httpLogIdx] = e;
+  httpLogIdx = (httpLogIdx + 1) % XDF_HTTP_LOG_MAX;
+  if (httpLogCnt < XDF_HTTP_LOG_MAX) httpLogCnt++;
+  httpTotal++;
+
+  Serial.printf("[HTTP] %s%s\n", host.c_str(), uri.c_str());
+}
+
+static String logHttpText() {
+  String o;
+  o.reserve(1200);
+  o += "总请求: ";
+  o += httpTotal;
+  o += "\n\n";
+  for (uint8_t i = 0; i < httpLogCnt; i++) {
+    uint8_t k = (httpLogIdx + XDF_HTTP_LOG_MAX - httpLogCnt + i) % XDF_HTTP_LOG_MAX;
+    o += httpLog[k];
+    o += '\n';
+  }
+  return o;
+}
+
+static void sendLogPage(const char *title, const String &text) {
+  String h;
+  h.reserve(text.length() + 400);
+  h += F("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
+  h += F("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+  h += F("<link rel=\"stylesheet\" href=\"/style.css\"><title>");
+  h += title;
+  h += F("</title></head><body><div class=\"wrap\"><header><span class=\"logo\"></span><h1>");
+  h += title;
+  h += F("</h1></header><div class=\"panel\"><div class=\"bd\"><pre>");
+  h += htmlEsc(text);
+  h += F("</pre></div></div><footer><a href=\"/adv\">返回</a></footer></div></body></html>");
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/html; charset=utf-8", h);
+}
+
+/* ---------------- 页面 ---------------- */
+
+static void handleRoot() {
+  if (!guard()) return;
+  dns::noteHttp(server.client().remoteIP(), server.hostHeader(), server.uri());
+  server.sendHeader("Location", "/adv", true);   // 未配置上游：直接进设置
+  server.send(302, "text/plain", "go /adv");
+}
+
+static void handlePortal() {
+  if (!guard()) return;
+  dns::noteHttp(server.client().remoteIP(), server.hostHeader(), server.uri());
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html; charset=utf-8", PAGE_PORTAL);
+}
+
+static void handleAdv() {
+  if (!guard()) return;
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html; charset=utf-8", PAGE_ADV);
+}
+
+static void handleDiag() {
+  if (!guard()) return;
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html; charset=utf-8", PAGE_DIAG);
+}
+
+static void handleSaved() {
+  if (!guard()) return;
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html; charset=utf-8", PAGE_SAVED);
+}
+
+static void handleCss() {
+  if (!guard()) return;
+  server.sendHeader("Cache-Control", "public, max-age=3600");
+  server.send_P(200, "text/css; charset=utf-8", XDF_CSS);
+}
+
+/* ---------------- JSON 接口 ---------------- */
+
+static void handleState() {
+  if (!guard()) return;
+
+  DnsStats ds = dns::stats();
+  char buf[760];
+  snprintf(buf, sizeof(buf),
+           "{\"sta\":%s,\"cfg\":%s,\"ssid\":\"%s\",\"rssi\":%d,\"ap_ip\":\"%s\","
+           "\"sta_ip\":\"%s\",\"up_dns\":\"%s\",\"clients\":%d,\"uptime_min\":%lu,"
+           "\"heap\":%u,\"wild\":%s,\"ht40\":%s,\"ver\":\"%s\",\"extra\":\"%s\","
+           "\"dns\":{\"hij\":%lu,\"fwd\":%lu,\"ans\":%lu,\"tmo\":%lu,\"cac\":%lu}}",
+           g_rt.staConnected ? "true" : "false",
+           g_rt.configMode ? "false" : "true",
+           jsonEsc(g_rt.cfgSsid).c_str(),
+           g_rt.staConnected ? WiFi.RSSI() : 0,
+           g_rt.apIp.toString().c_str(),
+           g_rt.staConnected ? WiFi.localIP().toString().c_str() : "-",
+           g_rt.staConnected ? WiFi.dnsIP(0).toString().c_str() : "-",
+           WiFi.softAPgetStationNum(),
+           (unsigned long)((millis() - g_rt.bootMs) / 60000UL),
+           (unsigned)ESP.getFreeHeap(),
+           g_rt.wildMode ? "true" : "false",
+           g_rt.ht40 ? "true" : "false",
+           XDF_VERSION,
+           jsonEsc(g_rt.cfgExtra).c_str(),
+           (unsigned long)ds.hijack, (unsigned long)ds.forward,
+           (unsigned long)ds.answered, (unsigned long)ds.timeout,
+           (unsigned long)ds.cached);
+  server.send(200, "application/json", buf);
+}
+
+static void handleToken() {
+  if (!guard()) return;
+  char buf[32];
+  snprintf(buf, sizeof(buf), "{\"t\":\"%08x\"}", (unsigned)s_token);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", buf);
+}
+
+static void handleScan() {
+  if (!guard()) return;
+  if (scanBusy) {
+    server.send(503, "application/json", "[]");
+    return;
+  }
+  scanBusy = true;
+
+  int n = WiFi.scanNetworks();
+  String j = "[";
+  for (int i = 0; i < n; i++) {
+    if (i) j += ',';
+    j += "{\"ssid\":\"";
+    j += jsonEsc(WiFi.SSID(i));
+    j += "\",\"rssi\":";
+    j += String(WiFi.RSSI(i));
+    j += ",\"enc\":";
+    j += (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "0" : "1");
+    j += '}';
+  }
+  j += ']';
+  WiFi.scanDelete();
+  server.send(200, "application/json", j);
+
+  scanBusy = false;
+}
+
+static void handleUpstream() {
+  if (!guard()) return;
+  if (!tokenOk()) { denyToken(); return; }
+
+  if (!store::saveUpstream(server.arg("ssid"), server.arg("pass"), server.arg("extra"))) {
+    server.send(400, "application/json", "{\"ok\":0,\"err\":\"参数不合法\"}");
+    return;
+  }
+  server.send(200, "application/json", "{\"ok\":1}");
+  rebootSoon(XDF_REBOOT_DELAY);
+}
+
+static void handleFactory() {
+  if (!guard()) return;
+  if (!tokenOk()) { denyToken(); return; }
+
+  store::clear();
+  server.send(200, "application/json", "{\"ok\":1}");
+  rebootSoon(600);
+}
+
+static void handleDebug() {
+  if (!guard()) return;
+  if (!tokenOk()) { denyToken(); return; }
+
+  bool needReboot = false;
+
+  if (server.hasArg("wild")) {
+    store::setWild(server.arg("wild") == "1");
+  }
+  if (server.hasArg("ht40")) {
+    bool on = (server.arg("ht40") == "1");
+    if (on != g_rt.ht40) {
+      store::setHt40(on);
+      needReboot = true;
+    }
+  }
+
+  char buf[96];
+  snprintf(buf, sizeof(buf), "{\"ok\":1,\"wild\":%s,\"ht40\":%s,\"reboot\":%s}",
+           g_rt.wildMode ? "true" : "false",
+           g_rt.ht40 ? "true" : "false",
+           needReboot ? "true" : "false");
+  server.send(200, "application/json", buf);
+
+  if (needReboot) rebootSoon(XDF_REBOOT_DELAY);
+}
+
+static void handleSelfTestStart() {
+  if (!guard()) return;
+  if (!tokenOk()) { denyToken(); return; }
+
+  dns::selfTestStart(server.hasArg("host") ? server.arg("host") : String("www.baidu.com"));
+  server.send(200, "application/json", "{\"ok\":1}");
+}
+
+static void handleSelfTestResult() {
+  if (!guard()) return;
+
+  SelfTest r = dns::selfTest();
+  char buf[260];
+  snprintf(buf, sizeof(buf),
+           "{\"state\":%u,\"host\":\"%s\",\"ip\":\"%s\",\"ms\":%lu}",
+           (unsigned)r.state, jsonEsc(r.host).c_str(),
+           r.ip.toString().c_str(), (unsigned long)r.ms);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", buf);
+}
+
+static void handleLogDns() {
+  if (!guard()) return;
+  sendLogPage("DNS 日志", dns::logText());
+}
+
+static void handleLogHttp() {
+  if (!guard()) return;
+  sendLogPage("请求日志", logHttpText());
+}
+
+/* 分块流式下载，用于测速 */
+static void handleSpeed() {
+  if (!guard()) return;
+
+  long kb = server.hasArg("kb") ? server.arg("kb").toInt() : 1024;
+  if (kb < 16) kb = 16;
+  if (kb > 8192) kb = 8192;
+
+  size_t total = (size_t)kb * 1024;
+  size_t sent = 0;
+
+  server.sendHeader("Cache-Control", "no-store");
+  server.chunkResponseBegin("application/octet-stream");
+  while (sent < total) {
+    size_t n = total - sent;
+    if (n > XDF_SPEED_CHUNK) n = XDF_SPEED_CHUNK;
+    server.chunkWrite((const char *)speedBuf, n);
+    sent += n;
+  }
+  server.chunkResponseEnd();
+}
+
+/* ---------------- 兜底：登录门户 ---------------- */
+
+static void redirectPortal() {
+  String loc = String("http://") + g_rt.apIp.toString() + "/";
+  server.sendHeader("Location", loc, true);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(302, "text/plain", "open portal");
+}
+
+static void handleNotFound() {
+  if (!guard()) return;
+
+  String host = server.hostHeader();
+  String uri = server.uri();
+  logHttp(host, uri);
+
+  if (uri == "/favicon.ico") {
+    server.send(204, "text/plain", "");
+    return;
+  }
+  dns::noteHttp(server.client().remoteIP(), host, uri);
+  redirectPortal();   // 探针请求走到这里 → 302 → 系统判定需要登录
+}
+
+/* ---------------- 启动 ---------------- */
+
+void web::start() {
+  memset(speedBuf, 0x41, sizeof(speedBuf));
+
+  s_token = esp_random();
+  if (s_token == 0) s_token = 0x9E3779B9u;
+
+  /* 未配置上游时，门户直接进高级页，省一次点击 */
+  if (g_rt.configMode) {
+    server.on("/", handleRoot);
+  } else {
+    server.on("/", handlePortal);
+  }
+  server.on("/adv", handleAdv);
+  server.on("/diag", handleDiag);
+  server.on("/saved", handleSaved);
+  server.on("/style.css", handleCss);
+
+  server.on("/api/state", handleState);
+  server.on("/api/token", handleToken);
+  server.on("/api/scan", handleScan);
+  server.on("/api/selftest/result", handleSelfTestResult);
+  server.on("/api/log/dns", handleLogDns);
+  server.on("/api/log/http", handleLogHttp);
+
+  server.on("/api/upstream", HTTP_POST, handleUpstream);
+  server.on("/api/factory", HTTP_POST, handleFactory);
+  server.on("/api/debug", HTTP_POST, handleDebug);
+  server.on("/api/selftest", HTTP_POST, handleSelfTestStart);
+
+  server.on("/speed", handleSpeed);
+
+  server.onNotFound(handleNotFound);
+  server.begin();
+
+  Serial.printf("[WEB] :80 up, token=%08x\n", (unsigned)s_token);
+}
+
+void web::loop() {
+  server.handleClient();
+}

@@ -1,0 +1,128 @@
+#include "net_gateway.h"
+
+#include <WiFi.h>
+#include <esp_err.h>
+#include <esp_netif.h>
+#include <esp_wifi.h>
+
+#include "config.h"
+#include "dns_server.h"
+#include "state.h"
+#include "store.h"
+
+static uint32_t staRetryAt = 0;
+static int      lastClients = -1;
+
+static String buildApSsid() {
+  uint64_t mac = ESP.getEfuseMac();
+  char sfx[8];
+  snprintf(sfx, sizeof(sfx), "%04X", (unsigned)((mac >> 32) & 0xFFFF));
+  return String(XDF_AP_PREFIX) + "-" + sfx;
+}
+
+/* 40MHz 只影响"网关↔设备"这段空口；能不能真跑 40M 还取决于对端。
+ * 实验性开关，出错可以长按 BOOT 恢复出厂。 */
+static void applyBandwidth() {
+  if (!g_rt.ht40) return;
+  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT40);
+  if (g_rt.cfgSsid.length() > 0) {
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+  }
+  Serial.println("[NET] bandwidth: HT40");
+}
+
+/* 没有上游配置：纯 AP，DNS 全劫持，连上就进配置页 */
+static void startConfigMode() {
+  g_rt.configMode = true;
+  g_rt.wildMode = true;
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAPConfig(g_rt.apIp, g_rt.apIp, IPAddress(255, 255, 255, 0));
+  WiFi.softAP(g_rt.apSsid.c_str(), XDF_AP_PASS, 6, false, XDF_AP_MAX_CONN);
+  delay(150);
+  g_rt.apIp = WiFi.softAPIP();
+  applyBandwidth();
+
+  Serial.println("[NET] mode=CONFIG (no upstream)");
+}
+
+static void startGateway() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(g_rt.cfgSsid.c_str(), g_rt.cfgPass.c_str());
+
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && !elapsed(t0, XDF_STA_WAIT_MS)) {
+    delay(100);
+  }
+  g_rt.staConnected = (WiFi.status() == WL_CONNECTED);
+
+  if (g_rt.staConnected) {
+    IPAddress sip = WiFi.localIP();
+    /* 上游也在 192.168.4.x 时换子网，避免和 softAP 默认网段撞车 */
+    if (sip[0] == 192 && sip[1] == 168 && sip[2] == 4) {
+      g_rt.apIp = IPAddress(192, 168, 5, 1);
+      Serial.println("[NET] subnet conflict, AP moved to 192.168.5.1");
+    }
+    Serial.printf("[NET] STA ip=%s gw=%s dns=%s\n",
+                  sip.toString().c_str(),
+                  WiFi.gatewayIP().toString().c_str(),
+                  WiFi.dnsIP(0).toString().c_str());
+  } else {
+    Serial.println("[NET] STA connect timeout, AP only");
+  }
+
+  esp_wifi_set_ps(WIFI_PS_NONE);   // 关省电，换吞吐和时延
+
+  WiFi.softAPConfig(g_rt.apIp, g_rt.apIp, IPAddress(255, 255, 255, 0));
+  WiFi.softAP(g_rt.apSsid.c_str(), XDF_AP_PASS, 6, false, XDF_AP_MAX_CONN);
+  delay(150);
+  g_rt.apIp = WiFi.softAPIP();
+  applyBandwidth();
+
+  esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+  if (ap == nullptr) {
+    Serial.println("[NET] NAPT: AP netif not found");
+    return;
+  }
+  esp_err_t err = esp_netif_napt_enable(ap);
+  Serial.printf("[NET] NAPT: %d (%s)\n", (int)err, esp_err_to_name(err));
+}
+
+void gw::start() {
+  g_rt.apSsid = buildApSsid();
+
+  if (g_rt.cfgSsid.length() == 0) {
+    startConfigMode();
+  } else {
+    startGateway();
+  }
+}
+
+void gw::loop() {
+  /* 上游掉线重连 */
+  if (g_rt.cfgSsid.length() > 0) {
+    if (WiFi.status() == WL_CONNECTED) {
+      if (!g_rt.staConnected) {
+        g_rt.staConnected = true;
+        Serial.println("[NET] STA back");
+      }
+    } else {
+      if (g_rt.staConnected) {
+        g_rt.staConnected = false;
+        Serial.println("[NET] STA lost");
+      }
+      if (reached(staRetryAt)) {
+        staRetryAt = millis() + XDF_STA_RETRY_MS;
+        WiFi.reconnect();
+      }
+    }
+  }
+
+  /* 客户端全部断开后清空播种状态，重连时才会重新弹门户 */
+  int now = WiFi.softAPgetStationNum();
+  if (now != lastClients) {
+    Serial.printf("[AP] clients=%d\n", now);
+    if (now == 0) dns::clientsReset();
+    lastClients = now;
+  }
+}
