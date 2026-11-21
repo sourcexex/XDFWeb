@@ -88,6 +88,14 @@ ul.feat li{margin:6px 0}
 .avatar{width:48px;height:48px;border-radius:50%;flex:none;display:block;object-fit:cover;
 border:1px solid var(--border);background:#fff}
 .aname{font-weight:600;font-size:15px;margin-bottom:2px}
+.modal{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;
+padding:20px;background:rgba(0,0,0,.62)}
+.modal-card{width:100%;max-width:340px;padding:18px;background:var(--panel);
+border:1px solid var(--border);border-radius:var(--radius)}
+.m-title{font-weight:600;font-size:14px;margin:0 0 12px}
+.mailbox{padding:12px;text-align:center;border:1px solid var(--border);border-radius:var(--radius-sm);
+background:var(--panel2);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:14px;
+user-select:all;-webkit-user-select:all}
 footer{margin-top:20px;font-size:12.5px;display:flex;gap:18px;justify-content:center;flex-wrap:wrap}
 footer a{color:var(--muted)}
 footer a:hover{color:var(--accent);text-decoration:none}
@@ -349,14 +357,61 @@ const char PAGE_ABOUT[] = R"HTML(<!doctype html>
     </div>
   </div>
   <div class="row" style="margin-top:14px;gap:18px">
-    <a href="mailto:sourcexex@outlook.com">邮件</a>
+    <a href="#" onclick="showMail();return false">邮件</a>
     <a href="https://github.com/sourcexex/">GitHub</a>
   </div>
 </div></div>
 
 <footer><a href="/">返回门户</a><a href="/diag">诊断</a><a href="/settings">设置</a></footer>
 </div>
+
+<div class="modal" id="mailModal" role="dialog" aria-modal="true" aria-label="联系作者"
+     style="display:none" onclick="if(event.target===this)closeMail()">
+  <div class="modal-card">
+    <p class="m-title">联系作者</p>
+    <p class="muted" style="margin:0 0 12px;font-size:12.5px">复制下面的地址，用任意邮箱应用发送即可。</p>
+    <div class="mailbox" id="mailAddr">sourcexex@outlook.com</div>
+    <div class="row" style="margin-top:14px">
+      <button class="pri" type="button" onclick="copyMail()">复制地址</button>
+      <button type="button" onclick="closeMail()">关闭</button>
+    </div>
+    <p class="note" id="mailMsg"></p>
+  </div>
+</div>
+
 <script>
+function showMail(){
+  document.getElementById('mailModal').style.display='flex';
+  document.getElementById('mailMsg').textContent='';
+}
+function closeMail(){
+  document.getElementById('mailModal').style.display='none';
+}
+function copyMail(){
+  var addr='sourcexex@outlook.com';
+  var msg=document.getElementById('mailMsg');
+  var ok=function(){msg.textContent='已复制到剪贴板';};
+  var bad=function(){msg.textContent='复制失败，长按上面的地址手动选中';};
+
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(addr).then(ok,bad);
+    return;
+  }
+  /* http 页面不是安全上下文，clipboard API 不可用，退回 execCommand */
+  try{
+    var ta=document.createElement('textarea');
+    ta.value=addr;
+    ta.style.position='fixed';
+    ta.style.top='-1000px';
+    document.body.appendChild(ta);
+    ta.select();
+    var done=document.execCommand('copy');
+    document.body.removeChild(ta);
+    done?ok():bad();
+  }catch(e){bad();}
+}
+document.addEventListener('keydown',function(e){if(e.key==='Escape')closeMail();});
+
 fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
   document.getElementById('ver').textContent='版本 '+j.ver;
 }).catch(function(){});
