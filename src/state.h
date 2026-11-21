@@ -12,6 +12,8 @@ struct Runtime {
   String    cfgExtra;
   bool      wildMode     = false;   // 全局 DNS 劫持（排障用）
   bool      staConnected = false;
+  bool      staConnecting = false;    // 正在切换到新的上游
+  uint32_t  staConnectAt  = 0;
   bool      configMode   = false;
   bool      ht40         = false;   // 40MHz 频宽（实验性，需重启）
   uint32_t  bootMs       = 0;

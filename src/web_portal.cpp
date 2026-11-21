@@ -15,6 +15,7 @@
 
 #include "config.h"
 #include "dns_server.h"
+#include "net_gateway.h"
 #include "state.h"
 #include "store.h"
 #include "web_ui.h"
@@ -133,15 +134,21 @@ static void sendLogPage(const char *title, const String &text) {
 static void handleRoot() {
   if (!guard()) return;
   dns::noteHttp(server.client().remoteIP(), server.hostHeader(), server.uri());
-  server.sendHeader("Location", "/adv", true);   // 未配置上游：直接进设置
-  server.send(302, "text/plain", "go /adv");
-}
 
-static void handlePortal() {
-  if (!guard()) return;
-  dns::noteHttp(server.client().remoteIP(), server.hostHeader(), server.uri());
+  /* 还没配上游：先引导，配完才是门户 */
+  if (g_rt.configMode) {
+    server.sendHeader("Location", "/welcome", true);
+    server.send(302, "text/plain", "go /welcome");
+    return;
+  }
   server.sendHeader("Cache-Control", "no-store");
   server.send_P(200, "text/html; charset=utf-8", PAGE_PORTAL);
+}
+
+static void handleWelcome() {
+  if (!guard()) return;
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html; charset=utf-8", PAGE_WELCOME);
 }
 
 static void handleAdv() {
@@ -239,12 +246,13 @@ static void handleUpstream() {
   if (!guard()) return;
   if (!tokenOk()) { denyToken(); return; }
 
+  /* 保存后不重启：运行时切上游，失败能立刻反馈 */
   if (!store::saveUpstream(server.arg("ssid"), server.arg("pass"), server.arg("extra"))) {
     server.send(400, "application/json", "{\"ok\":0,\"err\":\"参数不合法\"}");
     return;
   }
   server.send(200, "application/json", "{\"ok\":1}");
-  rebootSoon(XDF_REBOOT_DELAY);
+  gw::beginUpstream(g_rt.cfgSsid, g_rt.cfgPass);
 }
 
 static void handleFactory() {
@@ -368,12 +376,8 @@ void web::start() {
   s_token = esp_random();
   if (s_token == 0) s_token = 0x9E3779B9u;
 
-  /* 未配置上游时，门户直接进高级页，省一次点击 */
-  if (g_rt.configMode) {
-    server.on("/", handleRoot);
-  } else {
-    server.on("/", handlePortal);
-  }
+  server.on("/", handleRoot);
+  server.on("/welcome", handleWelcome);
   server.on("/adv", handleAdv);
   server.on("/diag", handleDiag);
   server.on("/saved", handleSaved);

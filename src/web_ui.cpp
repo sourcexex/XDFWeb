@@ -135,6 +135,112 @@ tick();setInterval(tick,10000);
 </script>
 </body></html>)HTML";
 
+/* ---------------- 首次使用：欢迎 / 引导连上游 ---------------- */
+
+const char PAGE_WELCOME[] = R"HTML(<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>欢迎 · XDFWeb</title>
+<link rel="stylesheet" href="/style.css">
+</head><body>
+<div class="wrap">
+<header><span class="logo"></span><h1>欢迎使用</h1><span class="spacer"></span>
+<span class="badge" id="badge">未配置</span></header>
+
+<div class="panel"><div class="hd">第 1 步 · 这是做什么的</div><div class="bd">
+  <p style="margin:0 0 8px">这台设备会开一个热点。你的设备连上后会自动弹出这个页面，
+  再通过你家的 WiFi 上网。</p>
+  <p class="note">需要一个能上网的 2.4GHz WiFi —— ESP32 不支持 5GHz。</p>
+</div></div>
+
+<div class="panel" id="form"><div class="hd">第 2 步 · 连接上游 WiFi</div><div class="bd">
+  <div class="row" style="margin-bottom:8px">
+    <input id="ssid" aria-label="上游 SSID" placeholder="WiFi 名称"
+      autocapitalize="off" autocorrect="off" spellcheck="false">
+    <button type="button" onclick="scan()">扫描</button>
+  </div>
+  <div class="row" style="margin-bottom:10px">
+    <input id="pass" type="password" aria-label="上游密码" placeholder="密码">
+  </div>
+  <div class="row">
+    <button class="pri" id="go" type="button" onclick="join()">保存并连接</button>
+    <span class="muted mono" id="st"></span>
+  </div>
+  <div id="list" style="margin-top:10px"></div>
+  <p class="note" id="msg"></p>
+</div></div>
+
+<div class="panel" id="done" style="display:none"><div class="bd">
+  <p style="margin:0 0 10px">已连接上游 WiFi，可以上网了。</p>
+  <button class="pri" onclick="location.href='/'">开始浏览</button>
+</div></div>
+
+<footer><a href="/adv">高级设置</a></footer>
+</div>
+<script>
+var TOKEN='';
+var tokenP=fetch('/api/token').then(function(r){return r.json()}).then(function(j){TOKEN=j.t;});
+function $(i){return document.getElementById(i)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function post(u,d){
+  return tokenP.then(function(){
+    d.t=TOKEN;
+    return fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams(d).toString()}).then(function(r){return r.json()});
+  });
+}
+function scan(){
+  $('list').innerHTML='<div class="item muted">扫描中…</div>';
+  fetch('/api/scan',{cache:'no-store'}).then(function(r){return r.json()}).then(function(a){
+    var l=$('list');l.innerHTML='';
+    if(!a||!a.length){l.innerHTML='<div class="item muted">没有扫到 2.4G 信号</div>';return;}
+    a.forEach(function(n){
+      var d=document.createElement('div');d.className='item';
+      var s=document.createElement('span');s.textContent=n.ssid||'(隐藏网络)';
+      var r=document.createElement('span');r.className='muted mono';
+      r.textContent=n.rssi+' dBm'+(n.enc?' 🔒':'');
+      d.appendChild(s);d.appendChild(r);
+      d.onclick=function(){$('ssid').value=n.ssid;};
+      l.appendChild(d);
+    });
+  }).catch(function(){$('list').innerHTML='<div class="item muted">扫描失败</div>';});
+}
+function join(){
+  var ssid=$('ssid').value.trim();
+  if(!ssid){$('msg').textContent='先选一个 WiFi';return;}
+  $('go').disabled=true;
+  $('st').textContent='连接中…';
+  $('msg').textContent='最多等 20 秒';
+  post('/api/upstream',{ssid:ssid,pass:$('pass').value}).then(function(j){
+    if(!j.ok){fail(j.err||'参数不合法');return;}
+    poll(0);
+  }).catch(function(){fail('请求失败');});
+}
+function fail(m){
+  $('go').disabled=false;
+  $('st').textContent='';
+  $('msg').textContent='没能连上：'+m+'。检查密码，或换一个 2.4G 信号重试。';
+}
+function ok(){
+  $('form').style.display='none';
+  $('done').style.display='';
+  var b=$('badge');b.textContent='已连接';b.className='badge ok';
+}
+function poll(n){
+  fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    if(j.sta){ok();return;}
+    if(n<40){setTimeout(function(){poll(n+1)},500);return;}
+    fail('连接超时');
+  }).catch(function(){
+    if(n<60){setTimeout(function(){poll(n+1)},500);return;}
+    fail('设备没有响应');
+  });
+}
+</script>
+</body></html>)HTML";
+
 /* ---------------- 高级：设置 ---------------- */
 
 const char PAGE_ADV[] = R"HTML(<!doctype html>
@@ -205,7 +311,7 @@ function save(e){
   e.preventDefault();
   post('/api/upstream',{ssid:$('ssid').value,pass:$('pass').value,extra:$('extra').value})
     .then(function(j){
-      if(j.ok){$('msg').textContent='已保存，设备重启中…约 20 秒后重连热点。';}
+      if(j.ok){$('msg').textContent='已保存，正在连接上游…';setTimeout(tick,3000);}
       else{$('msg').textContent='保存失败：'+(j.err||'参数不合法');}
     }).catch(function(){$('msg').textContent='保存失败：网络错误';});
   return false;

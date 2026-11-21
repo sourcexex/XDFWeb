@@ -88,6 +88,51 @@ static void startGateway() {
   Serial.printf("[NET] NAPT: %d (%s)\n", (int)err, esp_err_to_name(err));
 }
 
+/* 连接成功后的收尾：从配置模式转成网关模式，开 NAPT，关掉全劫持 */
+static void finishUpstream() {
+  IPAddress sip = WiFi.localIP();
+  Serial.printf("[NET] upstream ip=%s\n", sip.toString().c_str());
+
+  /* 上游和 softAP 同网段：只能改 AP 网段，重启最省事 */
+  if (sip[0] == 192 && sip[1] == 168 && sip[2] == g_rt.apIp[2]) {
+    Serial.println("[NET] subnet conflict, reboot to re-plan AP");
+    rebootSoon(1500);
+    return;
+  }
+
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  if (g_rt.configMode) {
+    esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (ap != nullptr) {
+      esp_err_t err = esp_netif_napt_enable(ap);
+      Serial.printf("[NET] NAPT on after upstream: %d\n", (int)err);
+    }
+    g_rt.configMode = false;
+    g_rt.wildMode = false;     // 配置模式的全局劫持必须关掉
+  }
+
+  g_rt.staConnected = true;
+}
+
+void gw::beginUpstream(const String &ssid, const String &pass) {
+  if (ssid.length() == 0) return;
+
+  if (g_rt.configMode) {
+    WiFi.mode(WIFI_AP_STA);    // 热点保持开着，只把 STA 加上
+    delay(100);
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFi.disconnect(false, false);
+  }
+  g_rt.staConnected = false;
+
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  g_rt.staConnecting = true;
+  g_rt.staConnectAt = millis();
+  Serial.printf("[NET] connecting upstream: %s\n", ssid.c_str());
+}
+
 void gw::start() {
   g_rt.apSsid = buildApSsid();
 
@@ -99,8 +144,17 @@ void gw::start() {
 }
 
 void gw::loop() {
-  /* 上游掉线重连 */
-  if (g_rt.cfgSsid.length() > 0) {
+  /* 换了上游，等连接结果 */
+  if (g_rt.staConnecting) {
+    if (WiFi.status() == WL_CONNECTED) {
+      g_rt.staConnecting = false;
+      finishUpstream();
+    } else if (elapsed(g_rt.staConnectAt, 20000)) {
+      g_rt.staConnecting = false;
+      Serial.println("[NET] upstream connect timeout");
+    }
+  } else if (g_rt.cfgSsid.length() > 0) {
+    /* 上游掉线重连 */
     if (WiFi.status() == WL_CONNECTED) {
       if (!g_rt.staConnected) {
         g_rt.staConnected = true;
