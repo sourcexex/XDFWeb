@@ -123,13 +123,16 @@ static void sendLogPage(const char *title, const String &text) {
   h.reserve(text.length() + 400);
   h += F("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
   h += F("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
-  h += F("<link rel=\"stylesheet\" href=\"/style.css\"><title>");
+  h += F("<link rel=\"stylesheet\" href=\"/style.css\">");
+  h += F("<script src=\"/theme.js\"></script><title>");
   h += title;
   h += F("</title></head><body><div class=\"wrap\"><header><span class=\"logo\"></span><h1>");
   h += title;
   h += F("</h1></header><div class=\"panel\"><div class=\"bd\"><pre>");
   h += htmlEsc(text);
-  h += F("</pre></div></div><footer><a href=\"/adv\">返回</a></footer></div></body></html>");
+  h += F("</pre></div></div><footer><a href=\"/settings\">返回</a></footer></div>");
+  h += F("<button class=\"themebtn\" id=\"themeBtn\" type=\"button\" onclick=\"toggleTheme()\" aria-label=\"切换主题\">☾</button>");
+  h += F("</body></html>");
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "text/html; charset=utf-8", h);
 }
@@ -191,6 +194,13 @@ static void handleLogo() {
   if (!guard()) return;
   server.sendHeader("Cache-Control", "public, max-age=86400");
   server.send_P(200, "image/png", (PGM_P)LOGO_PNG, LOGO_PNG_LEN);
+}
+
+/* 主题脚本：所有页面共用，含默认浅色的初始化 */
+static void handleThemeJs() {
+  if (!guard()) return;
+  server.sendHeader("Cache-Control", "public, max-age=86400");
+  server.send_P(200, "application/javascript; charset=utf-8", THEME_JS);
 }
 
 /* ---------------- JSON 接口 ---------------- */
@@ -450,6 +460,7 @@ void web::start() {
   server.on("/diag", handleDiag);
   server.on("/saved", handleSaved);
   server.on("/style.css", handleCss);
+  server.on("/theme.js", handleThemeJs);
   server.on("/logo.png", handleLogo);
 
   server.on("/api/state", handleState);

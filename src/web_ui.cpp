@@ -9,13 +9,29 @@
 #include "web_ui.h"
 
 const char XDF_CSS[] = R"HTML(
-:root{--bg:#0b0e14;--panel:#141a24;--panel2:#0f141c;--border:#232c3a;
---fg:#e6edf7;--muted:#8b98ad;--accent:#58a6ff;--ok:#3fb950;--err:#f85149;
---btn:#238636;--radius:14px;--radius-sm:10px}
+/* 浅色（默认） */
+:root{--radius:14px;--radius-sm:10px;
+--bg:#f6f8fa;--glow:rgba(9,105,218,.06);
+--panel:#ffffff;--panel2:#ffffff;--border:#d8dee4;
+--fg:#1f2328;--muted:#59636e;
+--accent:#0969da;--ok:#1a7f37;--err:#cf222e;--btn:#1f883d;
+--btn-bg:#f6f8fa;--btn-hover:#eef1f4;--btn-bh:#c3ccd6;
+--grid-bg:#f6f8fa;--grid-hover:#eef1f4;
+--pre-bg:#f6f8fa;--pre-fg:#1f2328;--hd-bg:rgba(0,0,0,.02);
+--ph:#8a9199;--modal:rgba(0,0,0,.45);--tabs:#eef1f4}
+/* 深色：由 <html data-theme="dark"> 打开 */
+html[data-theme="dark"]{--bg:#0b0e14;--glow:rgba(88,166,255,.10);
+--panel:#141a24;--panel2:#0f141c;--border:#232c3a;
+--fg:#e6edf7;--muted:#8b98ad;
+--accent:#58a6ff;--ok:#3fb950;--err:#f85149;--btn:#238636;
+--btn-bg:#1b2330;--btn-hover:#243044;--btn-bh:#334155;
+--grid-bg:#141a24;--grid-hover:#182031;
+--pre-bg:#0a0e15;--pre-fg:#c9d1d9;--hd-bg:rgba(255,255,255,.02);
+--ph:#5c6a7e;--modal:rgba(0,0,0,.62);--tabs:#0f141c}
 *{box-sizing:border-box}
 html,body{margin:0;padding:0}
 body{min-height:100vh;padding:0 0 40px;color:var(--fg);
-background:radial-gradient(900px 480px at 50% -8%,rgba(88,166,255,.10),transparent 65%),var(--bg);
+background:radial-gradient(900px 480px at 50% -8%,var(--glow),transparent 65%),var(--bg);
 font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;
 -webkit-text-size-adjust:100%}
 .wrap{max-width:620px;margin:0 auto;padding:0 18px}
@@ -36,22 +52,22 @@ box-shadow:0 0 0 4px rgba(63,185,80,.10);transition:border-color .2s,box-shadow 
 .alert{display:flex;align-items:center;justify-content:space-between;gap:12px;
 padding:12px 16px;margin:0 0 14px;border:1px solid rgba(248,81,73,.35);
 background:rgba(248,81,73,.08);border-radius:var(--radius);font-size:13.5px}
-.tabs{display:flex;gap:6px;margin:0 0 14px;padding:4px;background:var(--panel2);
+.tabs{display:flex;gap:6px;margin:0 0 14px;padding:4px;background:var(--tabs);
 border:1px solid var(--border);border-radius:var(--radius-sm)}
 .tab{flex:1;padding:9px 12px;background:transparent;border:0;color:var(--muted);font-weight:600}
-.tab:hover{background:rgba(255,255,255,.05);border-color:transparent}
-.tab.on{background:var(--panel);color:var(--fg)}
+.tab:hover{background:var(--btn-hover);border-color:transparent}
+.tab.on{background:var(--panel);color:var(--fg);box-shadow:inset 0 0 0 1px var(--border),0 1px 2px rgba(0,0,0,.08)}
 .search{display:flex;gap:10px;margin:0 0 16px}
 .search input{flex:1 1 auto}
 input,select{width:100%;min-width:0;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);
 background:var(--panel2);color:var(--fg);font:inherit;font-size:16px;
 transition:border-color .15s,box-shadow .15s}
 input:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(88,166,255,.18)}
-input::placeholder{color:#5c6a7e}
+input::placeholder{color:var(--ph)}
 button{flex:none;font:inherit;font-weight:600;font-size:14px;padding:11px 18px;border-radius:var(--radius-sm);
-border:1px solid var(--border);background:#1b2330;color:var(--fg);cursor:pointer;white-space:nowrap;
+border:1px solid var(--border);background:var(--btn-bg);color:var(--fg);cursor:pointer;white-space:nowrap;
 transition:background .15s,border-color .15s,transform .06s}
-button:hover{background:#243044;border-color:#334155}
+button:hover{background:var(--btn-hover);border-color:var(--btn-bh)}
 button:active{transform:translateY(1px)}
 button.pri{background:var(--btn);border-color:#2ea043;color:#fff}
 button.pri:hover{background:#2ea043}
@@ -62,7 +78,7 @@ a:hover{text-decoration:underline}
 .panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
 margin-bottom:14px;overflow:hidden}
 .panel>.hd{padding:11px 16px;border-bottom:1px solid var(--border);font-weight:600;font-size:11.5px;
-color:var(--muted);text-transform:uppercase;letter-spacing:.08em;background:rgba(255,255,255,.02)}
+color:var(--muted);text-transform:uppercase;letter-spacing:.08em;background:var(--hd-bg)}
 .panel>.bd{padding:16px}
 .row{display:flex;gap:10px;align-items:center}
 .center{text-align:center}
@@ -72,15 +88,15 @@ color:var(--muted);text-transform:uppercase;letter-spacing:.08em;background:rgba
 .muted{color:var(--muted)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
 .grid a{display:flex;align-items:center;justify-content:center;padding:15px 8px;text-align:center;
-border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--fg);background:var(--panel);
+border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--fg);background:var(--grid-bg);
 font-weight:500;transition:border-color .15s,background .15s}
-.grid a:hover{border-color:var(--accent);background:#182031;text-decoration:none}
+.grid a:hover{border-color:var(--accent);background:var(--grid-hover);text-decoration:none}
 .item{display:flex;justify-content:space-between;gap:10px;padding:10px 16px;
 border-bottom:1px solid var(--border);cursor:pointer;font-size:13.5px}
 .item:last-child{border-bottom:0}
-.item:hover{background:#182031}
-pre{background:#0a0e15;border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px;margin:0;
-white-space:pre-wrap;word-break:break-all;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:#c9d1d9}
+.item:hover{background:var(--grid-hover)}
+pre{background:var(--pre-bg);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px;margin:0;
+white-space:pre-wrap;word-break:break-all;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--pre-fg)}
 .note{color:var(--muted);font-size:12.5px;margin:10px 0 0}
 ul.feat{margin:10px 0 16px;padding-left:20px;color:var(--muted);font-size:13px}
 ul.feat li{margin:6px 0}
@@ -90,30 +106,57 @@ ul.feat li{margin:6px 0}
 border:1px solid var(--border);background:#fff}
 .aname{font-weight:600;font-size:15px;margin-bottom:2px}
 .modal{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;
-padding:20px;background:rgba(0,0,0,.62)}
+padding:20px;background:var(--modal)}
 .modal-card{width:100%;max-width:340px;padding:18px;background:var(--panel);
 border:1px solid var(--border);border-radius:var(--radius)}
 .m-title{font-weight:600;font-size:14px;margin:0 0 12px}
 .mailbox{padding:12px;text-align:center;border:1px solid var(--border);border-radius:var(--radius-sm);
 background:var(--panel2);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:14px;
 user-select:all;-webkit-user-select:all}
+/* 右下角主题切换 */
+.themebtn{position:fixed;right:16px;bottom:16px;z-index:40;width:42px;height:42px;padding:0;
+border-radius:50%;border:1px solid var(--border);background:var(--panel);color:var(--fg);
+font-size:17px;line-height:1;display:flex;align-items:center;justify-content:center;
+box-shadow:0 2px 8px rgba(0,0,0,.18)}
 footer{margin-top:20px;font-size:12.5px;display:flex;gap:18px;justify-content:center;flex-wrap:wrap}
 footer a{color:var(--muted)}
 footer a:hover{color:var(--accent);text-decoration:none}
-@media (prefers-color-scheme:light){
-:root{--bg:#f6f8fa;--panel:#ffffff;--panel2:#ffffff;--border:#d8dee4;--fg:#1f2328;
---muted:#59636e;--accent:#0969da;--ok:#1a7f37;--err:#cf222e;--btn:#1f883d}
-body{background:radial-gradient(900px 480px at 50% -8%,rgba(9,105,218,.06),transparent 65%),var(--bg)}
-input,select{background:#fff}
-button{background:#f6f8fa}
-button:hover{background:#eef1f4;border-color:#c3ccd6}
-.grid a{background:#fff}
-.grid a:hover{background:#f6f8fa}
-.item:hover{background:#f6f8fa}
-pre{background:#f6f8fa;color:#1f2328}
-.panel>.hd{background:rgba(0,0,0,.02)}
-}
 )HTML";
+
+/* ---------------- 主题脚本 ---------------- */
+
+const char THEME_JS[] = R"JS(/* 主题：默认浅色，选择记在 localStorage */
+(function(){
+  var t='light';
+  try{ if(localStorage.getItem('theme')==='dark') t='dark'; }catch(e){}
+  document.documentElement.setAttribute('data-theme',t);
+})();
+function themeNow(){
+  return document.documentElement.getAttribute('data-theme')==='dark'?'dark':'light';
+}
+function syncThemeBtn(){
+  var b=document.getElementById('themeBtn');
+  if(!b) return;
+  var dark=themeNow()==='dark';
+  b.textContent=dark?'☀':'☾';
+  var tip=dark?'切换到浅色模式':'切换到深色模式';
+  b.title=tip;
+  b.setAttribute('aria-label',tip);
+}
+function setTheme(t){
+  document.documentElement.setAttribute('data-theme',t==='dark'?'dark':'light');
+  try{ localStorage.setItem('theme',themeNow()); }catch(e){}
+  syncThemeBtn();
+  if(window.__onThemeChange) window.__onThemeChange(themeNow());
+}
+function toggleTheme(){
+  setTheme(themeNow()==='dark'?'light':'dark');
+}
+document.addEventListener('DOMContentLoaded',function(){
+  syncThemeBtn();
+  if(window.__onThemeChange) window.__onThemeChange(themeNow());
+});
+)JS";
 
 /* ---------------- 基础：门户 ---------------- */
 
@@ -123,6 +166,7 @@ const char PAGE_PORTAL[] = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>XDFWeb</title>
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 </head><body>
 <div class="wrap">
 <div class="hero">
@@ -191,6 +235,7 @@ function tick(){
 }
 loadSc();tick();setInterval(tick,10000);
 </script>
+<button class="themebtn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换主题">☾</button>
 </body></html>)HTML";
 
 /* ---------------- 首次使用：欢迎 / 引导连上游 ---------------- */
@@ -201,6 +246,7 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>欢迎 · XDFWeb</title>
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 </head><body>
 <div class="wrap">
 <div class="hero">
@@ -309,6 +355,7 @@ function poll(n){
   });
 }
 </script>
+<button class="themebtn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换主题">☾</button>
 </body></html>)HTML";
 
 /* ---------------- 关于 ---------------- */
@@ -319,6 +366,7 @@ const char PAGE_ABOUT[] = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>关于 · XDF Web</title>
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 </head><body>
 <div class="wrap">
 <div class="hero">
@@ -417,6 +465,7 @@ fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(f
   document.getElementById('ver').textContent='版本 '+j.ver;
 }).catch(function(){});
 </script>
+<button class="themebtn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换主题">☾</button>
 </body></html>)HTML";
 
 /* ---------------- 高级：设置 ---------------- */
@@ -427,6 +476,7 @@ const char PAGE_SETTINGS[] = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>设置 · XDFWeb</title>
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 </head><body>
 <div class="wrap">
 <header><h1>设置</h1><span class="spacer"></span>
@@ -477,6 +527,13 @@ const char PAGE_SETTINGS[] = R"HTML(<!doctype html>
     <button class="pri" type="button" onclick="saveSc()">保存</button>
   </div>
   <p class="note" id="scmsg">名称 + 链接，最多 8 条，只接受 http(s)。</p>
+</div></div>
+
+<div class="panel"><div class="hd">外观</div><div class="bd">
+  <div class="tabs" style="margin:0">
+    <button class="tab" id="thLight" type="button" onclick="setTheme('light')">浅色</button>
+    <button class="tab" id="thDark" type="button" onclick="setTheme('dark')">深色</button>
+  </div>
 </div></div>
 
 </div><!-- /secBasic -->
@@ -662,9 +719,15 @@ function setTab(t){
   $('tabAdv').className='tab'+(t==='advanced'?' on':'');
   try{localStorage.setItem('tab',t);}catch(e){}
 }
+window.__onThemeChange=function(t){
+  var l=$('thLight'),d=$('thDark');
+  if(l)l.className='tab'+(t==='light'?' on':'');
+  if(d)d.className='tab'+(t==='dark'?' on':'');
+};
 loadSc();tick();setInterval(tick,5000);
 try{setTab(localStorage.getItem('tab')||'basic');}catch(e){setTab('basic');}
 </script>
+<button class="themebtn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换主题">☾</button>
 </body></html>)HTML";
 
 /* ---------------- 诊断 ---------------- */
@@ -675,6 +738,7 @@ const char PAGE_DIAG[] = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>诊断 · XDFWeb</title>
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 </head><body>
 <div class="wrap">
 <header><h1>诊断</h1><span class="spacer"></span>
@@ -791,6 +855,7 @@ function dnsTest(){  $('st').textContent='测试中…';
   }
 }
 </script>
+<button class="themebtn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换主题">☾</button>
 </body></html>)HTML";
 
 /* ---------------- 已保存 ---------------- */
@@ -801,6 +866,7 @@ const char PAGE_SAVED[] = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>已保存 · XDFWeb</title>
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 </head><body>
 <div class="wrap">
 <header><h1>XDFWeb</h1></header>
@@ -810,4 +876,5 @@ const char PAGE_SAVED[] = R"HTML(<!doctype html>
 </div></div>
 <footer><a href="/">返回门户</a></footer>
 </div>
+<button class="themebtn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换主题">☾</button>
 </body></html>)HTML";
