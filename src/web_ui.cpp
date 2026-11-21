@@ -127,12 +127,14 @@ const char PAGE_PORTAL[] = R"HTML(<!doctype html>
 function $(i){return document.getElementById(i)}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+/* 默认搜索引擎：想换直接改这一行（DuckDuckGo: https://duckduckgo.com/?q=） */
+var SEARCH='https://cn.bing.com/search?q=';
 function go(e){
   e.preventDefault();
   var v=$('u').value.trim();
   if(!v)return false;
   if(!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)){
-    v=/^[\w-]+(\.[\w-]+)+([\/:?#]|$)/.test(v)?'https://'+v:'https://m.baidu.com/s?wd='+encodeURIComponent(v);
+    v=/^[\w-]+(\.[\w-]+)+([\/:?#]|$)/.test(v)?'https://'+v:SEARCH+encodeURIComponent(v);
   }
   location.href=v;
   return false;
@@ -180,8 +182,8 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
 </div>
 
 <div class="panel" id="intro"><div class="bd">
-  <p style="margin:0 0 10px">这台小设备会开一个 WiFi 热点。你的设备连上之后，系统会自动弹出
-  “登录网络”的页面 —— 那就是入口。</p>
+  <p style="margin:0 0 10px">欢迎使用 XDF Web，这个设备专为 XDF 设计，但理论上任何没有禁用强制门户的学习机都可以使用，可以让你的学习机访问任何网站。
+  接下来需要几步设置。祝您使用愉快！</p>
   <ul class="feat">
     <li>两步完成：选 WiFi、输密码</li>
     <li>不用改设备：不装 App、不改系统设置</li>
@@ -191,7 +193,7 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
 </div></div>
 
 <div class="panel" id="form" style="display:none"><div class="hd">连接上游 WiFi</div><div class="bd">
-  <p class="step">只支持 2.4GHz</p>
+  <p class="step">XDF Web 将使用这个 WiFi 连接互联网。仅支持 2.4GHz</p>
   <div class="row" style="margin-bottom:8px">
     <input id="ssid" aria-label="上游 SSID" placeholder="WiFi 名称"
       autocapitalize="off" autocorrect="off" spellcheck="false">
@@ -209,6 +211,7 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
 </div></div>
 
 <div class="panel" id="done" style="display:none"><div class="bd">
+  <p style="margin:0 0 20px;font-size:20px;text-align:center">Success</p>
   <p style="margin:0 0 10px">已连接上游 WiFi，可以上网了。</p>
   <button class="pri" onclick="location.href='/'">开始浏览</button>
 </div></div>
@@ -298,7 +301,8 @@ const char PAGE_ABOUT[] = R"HTML(<!doctype html>
 </div>
 
 <div class="panel"><div class="hd">这是什么</div><div class="bd">
-  <p style="margin:0 0 10px">一台 ESP32 开出的热点。设备连上后，系统会自动弹出
+  <p style="margin:0 0 10px">XDF Web，这个设备专为 XDF 设计，但理论上任何没有禁用强制门户的学习机都可以使用，可以让你的学习机访问任何网站。
+  学习机连上该设备 WiFi 后，系统会自动弹出
   “登录网络”的页面 —— 那就是入口；通过它，受限设备也能像接普通 WiFi 一样上网。</p>
   <p class="note">流量经本机转发到上游 WiFi。固件不解密、不修改网页内容，
   所以证书校验和视频都能正常工作。</p>

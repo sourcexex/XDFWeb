@@ -82,6 +82,14 @@ static const ShortcutDef DEFAULTS[] = {
 加一行就多一个入口，改完重新编译即可。用户在 `/adv` 改过之后会写进 NVS，
 不再用这张表；恢复出厂才会回到默认值。最多 8 条，只接受 `http(s)` 链接。
 
+### 默认搜索引擎
+
+地址栏里输入的不是网址时，走必应搜索。换引擎改 `src/web_ui.cpp` 首页脚本里的这一行：
+
+```js
+var SEARCH='https://cn.bing.com/search?q=';
+```
+
 ## 5. 接口
 
 | 方法 | 路径 | 说明 |
