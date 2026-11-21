@@ -2,7 +2,7 @@
 
 /* 全局常量：集中放这里，避免散落在各个模块 */
 
-#define XDF_VERSION       "0.6.0"
+#define XDF_VERSION       "0.6.1"
 #define XDF_AP_PREFIX     "XDF-Web"
 #define XDF_AP_PASS       "xdfweb123"   /* 出厂默认热点密码，用户可在设置里改 */
 

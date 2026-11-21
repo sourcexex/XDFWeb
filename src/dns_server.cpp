@@ -1,17 +1,17 @@
 /*
- * DNS锛氶棬鎴峰姭鎸?+ 涓婃父杞彂
+ * DNS：门户劫持 + 上游转发
  *
- * 璁捐瑕佺偣
- *  1) 鍙姭鎸佹帰閽堝煙鍚嶏紝鍏朵綑鍘熸牱杞彂 鈫?HTTPS/QUIC 涓嶅彈褰卞搷锛岄€熷害灏辨槸 NAT 鐨勯€熷害
- *  2) pending 琛?+ 鐙珛涓婃父浜嬪姟 id 鈫?骞跺彂鏌ヨ銆佷贡搴忓簲绛斻€佽繜鍒板簲绛斾簰涓嶆薄鏌? *  3) 瀹㈡埛绔挱绉嶏細鏂板鎴风鎺ュ叆鍚庡厛鍏ㄥ姭鎸侊紝鐩村埌瀹冪湡鐨勮闂埌闂ㄦ埛锛涢『鎵嬪浼氭帰閽堝煙鍚? *  4) 鍙湇鍔℃湰鐑偣缃戞锛屼笉鍋氬紑鏀捐В鏋愬櫒锛堝惁鍒欎細琚綋鎴?DNS 鏀惧ぇ鍣級
+ * 设计要点
+ *  1) 只劫持探针域名，其余原样转发 → HTTPS/QUIC 不受影响，速度就是 NAT 的速度
+ *  2) pending 表 + 独立上游事务 id → 并发查询、乱序应答、迟到应答互不污染
+ *  3) 客户端播种：新客户端接入后先全劫持，直到它真的访问到门户；顺手学会探针域名
+ *  4) 只服务本热点网段，不做开放解析器（否则会被当成 DNS 放大器）
  */
 
 #include "dns_server.h"
 
 #include <WiFi.h>
 #include <WiFiUdp.h>
-#include <lwip/dns.h>
-#include <lwip/ip_addr.h>
 
 #include "config.h"
 #include "state.h"
@@ -20,7 +20,7 @@
 static WiFiUDP sock;    // 瀹㈡埛绔晶 :53
 static WiFiUDP upSock;  // 涓婃父渚?:5353
 
-/* ---------------- 鎺㈤拡鍩熷悕 ---------------- */
+/* ---------------- 探针域名 ---------------- */
 
 static const char *const PROBE_HOSTS[] = {
     "connectivitycheck.gstatic.com",
@@ -45,7 +45,7 @@ static bool hostMatches(const String &h, const char *pat) {
   return h.endsWith(String(".") + pat);
 }
 
-/* 鍘绘帀 Host 澶撮噷鍙兘甯︾殑绔彛 */
+/* 去掉 Host 头里可能带的端口 */
 static String stripPort(const String &h) {
   int i = h.indexOf(':');
   return i < 0 ? h : h.substring(0, i);
@@ -75,7 +75,7 @@ static bool looksProbePath(const String &p) {
          p.indexOf("ncsi") >= 0 || p.indexOf("success.txt") >= 0;
 }
 
-/* ---------------- 鏃ュ織 ---------------- */
+/* ---------------- 日志 ---------------- */
 
 static String logName[XDF_DNS_LOG_MAX];
 static bool   logHij[XDF_DNS_LOG_MAX];
@@ -106,7 +106,7 @@ String dns::logText() {
   return o;
 }
 
-/* ---------------- 缁熻 ---------------- */
+/* ---------------- 统计 ---------------- */
 
 static DnsStats st;
 
@@ -202,7 +202,7 @@ static bool extractAnswer(const uint8_t *buf, int len, char *name, size_t nsz, u
   return false;
 }
 
-/* ---------------- 瀹㈡埛绔挱绉?---------------- */
+/* ---------------- 客户端播种 ---------------- */
 
 struct SeedClient {
   uint32_t ip;
@@ -256,7 +256,7 @@ void dns::noteHttp(const IPAddress &ip, const String &host, const String &uri) {
   }
 }
 
-/* ---------------- 鎶ユ枃澶勭悊 ---------------- */
+/* ---------------- 报文处理 ---------------- */
 
 static bool parseQuestion(const uint8_t *buf, int len, char *name, size_t nsz,
                           uint16_t &qtype, int &qend) {
@@ -285,7 +285,7 @@ static bool parseQuestion(const uint8_t *buf, int len, char *name, size_t nsz,
   return true;
 }
 
-/* A 璁板綍鎸囧悜缃戝叧锛涘叾瀹冪被鍨嬬粰绌虹瓟妗堬紝璁╁鎴风蹇€熷洖钀?IPv4 */
+/* A 记录指向网关；其它类型给空答案，让客户端快速回落 IPv4 */
 static int buildAnswer(const uint8_t *req, int len, int qend, uint16_t qtype,
                        const IPAddress &ip, uint8_t *out, int cap) {
   if (qend > len || qend + 16 > cap) return 0;
@@ -309,7 +309,7 @@ static int buildAnswer(const uint8_t *req, int len, int qend, uint16_t qtype,
   return p;
 }
 
-/* ---------------- 涓婃父杞彂 ---------------- */
+/* ---------------- 上游转发 ---------------- */
 
 struct Pend {
   bool      used;
@@ -342,7 +342,7 @@ static Pend *pendAlloc() {
   return &pend[oldest];
 }
 
-/* 涓婃父 DHCP DNS 鈫?缃戝叧 鈫?鍏叡 DNS锛岃皝鍏堝洖閮界畻 */
+/* 上游 DHCP DNS → 网关 → 公共 DNS，谁先回都算 */
 static void upstreamSend(uint8_t *q, int len, uint16_t utid) {
   wr16(q, utid);
 
@@ -411,27 +411,49 @@ static void handleQuery(const uint8_t *qb, int len, const IPAddress &cip, uint16
   st.forward++;
 }
 
-/* 鑷锛氱敤 lwIP 鐨勫紓姝ヨВ鏋愶紝澶辫触涔熶笉浼氬崱浣?loop */
+/* 自检：走自己的 DNS 转发器，不碰 lwIP 原始 API
+ *
+ * 早先这里直接调 dns_gethostbyname()。那是 lwIP 的 raw API，必须在 tcpip 线程
+ * 或持 core lock 调用；本工程开了 CONFIG_LWIP_TCPIP_CORE_LOCKING 和
+ * ESP_LWIP_ASSERT，在 HTTP 线程裸调会直接断言 panic —— 表现就是"点自检就卡退"。
+ * 现在请求只置标志，由 dnsTask 自己发查询、收应答，和普通转发走同一条路径。 */
+
+#define ST_TID 0x7F7Fu
+
 static volatile uint8_t  stState = ST_IDLE;
 static volatile uint8_t  stIp[4] = {0, 0, 0, 0};
 static volatile uint32_t stMs = 0;
+static volatile bool     stReq = false;
 static uint32_t          stStart = 0;
 static char              stHost[XDF_HOST_MAX] = {0};
 
-static void stCallback(const char *name, const ip_addr_t *addr, void *arg) {
-  (void)name;
-  (void)arg;
-  if (addr != nullptr && IP_IS_V4(addr)) {
-    const ip4_addr_t *a = ip_2_ip4(addr);
-    stIp[0] = ip4_addr1_16(a);
-    stIp[1] = ip4_addr2_16(a);
-    stIp[2] = ip4_addr3_16(a);
-    stIp[3] = ip4_addr4_16(a);
-    stState = ST_OK;
-  } else {
-    stState = ST_FAIL;
+/* 构造一条 A 查询：12 字节头 + QNAME + QTYPE/QCLASS */
+static int buildQuery(const char *host, uint8_t *out, int cap, uint16_t tid) {
+  if (cap < 32) return 0;
+
+  memset(out, 0, 12);
+  out[0] = (uint8_t)(tid >> 8);
+  out[1] = (uint8_t)(tid & 0xFF);
+  out[2] = 0x01;                 // RD
+  out[4] = 0; out[5] = 1;        // QDCOUNT
+
+  int p = 12;
+  const char *s = host;
+  while (*s) {
+    if (p >= cap - 8) return 0;
+    const char *dot = strchr(s, '.');
+    int len = dot ? (int)(dot - s) : (int)strlen(s);
+    if (len <= 0 || len > 63) return 0;
+    out[p++] = (uint8_t)len;
+    memcpy(out + p, s, len);
+    p += len;
+    s += len;
+    if (*s == '.') s++;
   }
-  stMs = millis() - stStart;
+  out[p++] = 0;
+  out[p++] = 0; out[p++] = 1;    // TYPE A
+  out[p++] = 0; out[p++] = 1;    // CLASS IN
+  return p;
 }
 
 void dns::selfTestStart(const String &host) {
@@ -442,25 +464,15 @@ void dns::selfTestStart(const String &host) {
 
   strncpy(stHost, h.c_str(), sizeof(stHost) - 1);
   stHost[sizeof(stHost) - 1] = 0;
+
+  stIp[0] = 0;
+  stIp[1] = 0;
+  stIp[2] = 0;
+  stIp[3] = 0;
   stMs = 0;
   stStart = millis();
   stState = ST_PENDING;
-
-  ip_addr_t addr;
-  err_t e = dns_gethostbyname(stHost, &addr, stCallback, nullptr);
-  if (e == ERR_OK) {
-    const ip4_addr_t *a = ip_2_ip4(&addr);
-    stIp[0] = ip4_addr1_16(a);
-    stIp[1] = ip4_addr2_16(a);
-    stIp[2] = ip4_addr3_16(a);
-    stIp[3] = ip4_addr4_16(a);
-    stState = ST_OK;
-    stMs = millis() - stStart;
-  } else if (e != ERR_INPROGRESS) {
-    stState = ST_FAIL;
-  } else {
-    Serial.printf("[DNS] selftest pending: %s\n", stHost);
-  }
+  stReq = true;   // 真正的发送交给 dnsTask，避免跨线程操作 socket
 }
 
 SelfTest dns::selfTest() {
@@ -472,7 +484,7 @@ SelfTest dns::selfTest() {
   return r;
 }
 
-/* ---------------- 涓诲惊鐜换鍔?---------------- */
+/* ---------------- 主循环任务 ---------------- */
 
 static void dnsTask(void *) {
   /* 绑定失败就重试，不要让 DNS 静默死掉 */
@@ -489,13 +501,26 @@ static void dnsTask(void *) {
   static uint8_t rb[XDF_DNS_BUF];
 
   for (;;) {
+    /* 自检请求：由本线程发查询，避免跨线程操作 socket */
+    if (stReq) {
+      stReq = false;
+      int qn = buildQuery(stHost, qb, sizeof(qb), ST_TID);
+      if (qn > 0) {
+        upstreamSend(qb, qn, ST_TID);
+        Serial.printf("[DNS] selftest query: %s\n", stHost);
+      } else {
+        stState = ST_FAIL;
+        stMs = millis() - stStart;
+      }
+    }
+
     int len = sock.parsePacket();
     if (len > 0) {
       IPAddress cip = sock.remoteIP();
       uint16_t cport = sock.remotePort();
       len = sock.read(qb, sizeof(qb));
 
-      /* 鍙湇鍔℃湰鐑偣缃戞锛氶槻姝㈣涓婃父缃戠粶褰撴垚寮€鏀捐В鏋愬櫒 */
+/* 只服务本热点网段：防止被上游网络当成开放解析器 */
       if (len >= 12 && inApSubnet(cip)) {
         handleQuery(qb, len, cip, cport, rb);
       }
@@ -508,6 +533,25 @@ static void dnsTask(void *) {
       if (rn < 12) continue;
 
       uint16_t utid = rd16(rb);
+
+      if (utid == ST_TID) {            // 自检应答：只记录，不回给客户端
+        if (stState == ST_PENDING) {
+          char nm[XDF_HOST_MAX];
+          uint32_t ip4 = 0;
+          if (extractAnswer(rb, rn, nm, sizeof(nm), ip4)) {
+            stIp[0] = (uint8_t)(ip4 >> 24);
+            stIp[1] = (uint8_t)(ip4 >> 16);
+            stIp[2] = (uint8_t)(ip4 >> 8);
+            stIp[3] = (uint8_t)ip4;
+            stState = ST_OK;
+          } else {
+            stState = ST_FAIL;
+          }
+          stMs = millis() - stStart;
+        }
+        continue;
+      }
+
       if (!(utid & 0x8000u)) continue;
       int idx = utid & 0x0F;
       if (idx >= XDF_PEND_MAX) continue;
@@ -531,6 +575,12 @@ static void dnsTask(void *) {
         pend[i].used = false;
         st.timeout++;
       }
+    }
+
+    /* 自检超时：3 秒没回就算失败，别让页面一直转圈 */
+    if (stState == ST_PENDING && (now - stStart) > 3000UL) {
+      stState = ST_FAIL;
+      stMs = now - stStart;
     }
 
     delay(1);
