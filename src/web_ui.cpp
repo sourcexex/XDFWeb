@@ -33,6 +33,14 @@ display:flex;align-items:center;justify-content:center;gap:12px}
 .status{width:13px;height:13px;border-radius:50%;border:2px solid var(--ok);flex:none;
 box-shadow:0 0 0 4px rgba(63,185,80,.10);transition:border-color .2s,box-shadow .2s}
 .status.off{border-color:var(--err);box-shadow:0 0 0 4px rgba(248,81,73,.10)}
+.alert{display:flex;align-items:center;justify-content:space-between;gap:12px;
+padding:12px 16px;margin:0 0 14px;border:1px solid rgba(248,81,73,.35);
+background:rgba(248,81,73,.08);border-radius:var(--radius);font-size:13.5px}
+.tabs{display:flex;gap:6px;margin:0 0 14px;padding:4px;background:var(--panel2);
+border:1px solid var(--border);border-radius:var(--radius-sm)}
+.tab{flex:1;padding:9px 12px;background:transparent;border:0;color:var(--muted);font-weight:600}
+.tab:hover{background:rgba(255,255,255,.05);border-color:transparent}
+.tab.on{background:var(--panel);color:var(--fg)}
 .search{display:flex;gap:10px;margin:0 0 16px}
 .search input{flex:1 1 auto}
 input,select{width:100%;min-width:0;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);
@@ -115,13 +123,18 @@ const char PAGE_PORTAL[] = R"HTML(<!doctype html>
   <button class="pri" type="submit">打开</button>
 </form>
 
+<div class="alert" id="offline" style="display:none">
+  <span>未连上上游 WiFi</span>
+  <button class="pri" type="button" onclick="location.href='/settings'">去连接</button>
+</div>
+
 <div class="grid" id="sc"></div>
 
 <div class="panel"><div class="hd">状态</div>
   <div class="bd kv" id="kv"><span class="k">读取中</span><span></span></div>
 </div>
 
-<footer><a href="/about">关于</a><a href="/diag">诊断</a><a href="/adv">高级</a></footer>
+<footer><a href="/about">关于</a><a href="/diag">诊断</a><a href="/settings">设置</a></footer>
 </div>
 <script>
 function $(i){return document.getElementById(i)}
@@ -154,6 +167,7 @@ function loadSc(){
 function tick(){
   fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
     $('st').className='status'+(j.sta?'':' off');
+    $('offline').style.display=j.sta?'none':'flex';
     $('kv').innerHTML=
       '<span class="k">上游</span><span>'+esc(j.ssid||'未设置')+(j.sta?'':'（离线）')+'</span>'+
       '<span class="k">网关</span><span class="mono">'+esc(j.ap_ip)+'</span>'+
@@ -216,7 +230,7 @@ const char PAGE_WELCOME[] = R"HTML(<!doctype html>
   <button class="pri" onclick="location.href='/'">开始浏览</button>
 </div></div>
 
-<footer><a href="/about">关于</a><a href="/adv">高级设置</a></footer>
+<footer><a href="/about">关于</a><a href="/settings">设置</a></footer>
 </div>
 <script>
 var TOKEN='';
@@ -322,7 +336,7 @@ const char PAGE_ABOUT[] = R"HTML(<!doctype html>
   <li>依赖设备系统会弹门户；ROM 关掉这项功能就没法用</li>
 </ul></div></div>
 
-<footer><a href="/">返回门户</a><a href="/diag">诊断</a><a href="/adv">高级</a></footer>
+<footer><a href="/">返回门户</a><a href="/diag">诊断</a><a href="/settings">设置</a></footer>
 </div>
 <script>
 fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
@@ -333,25 +347,32 @@ fetch('/api/state',{cache:'no-store'}).then(function(r){return r.json()}).then(f
 
 /* ---------------- 高级：设置 ---------------- */
 
-const char PAGE_ADV[] = R"HTML(<!doctype html>
+const char PAGE_SETTINGS[] = R"HTML(<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>高级设置 · XDFWeb</title>
+<title>设置 · XDFWeb</title>
 <link rel="stylesheet" href="/style.css">
 </head><body>
 <div class="wrap">
-<header><h1>高级设置</h1><span class="spacer"></span>
+<header><h1>设置</h1><span class="spacer"></span>
 <span class="badge" id="badge">…</span></header>
 
 <p class="note" id="warn" style="display:none;color:#d29922">当前没有上游配置，填一个 WiFi 才能上网。</p>
+
+<div class="tabs">
+  <button class="tab" id="tabBasic" type="button" onclick="setTab('basic')">基础</button>
+  <button class="tab" id="tabAdv" type="button" onclick="setTab('advanced')">高级</button>
+</div>
+
+<div id="secBasic">
 
 <div class="panel"><div class="hd">上游 WiFi · 2.4GHz</div><div class="bd">
   <form onsubmit="return save(event)">
     <div class="row" style="margin-bottom:8px"><input id="ssid" aria-label="上游 SSID" placeholder="SSID" required></div>
     <div class="row" style="margin-bottom:8px"><input id="pass" type="password" aria-label="上游密码" placeholder="密码（开放网络留空）"></div>
     <div class="row" style="margin-bottom:10px"><input id="extra" aria-label="额外探针域名" placeholder="额外探针域名，逗号分隔（可留空）"></div>
-    <div class="row"><button class="pri" type="submit">保存并重启</button>
+    <div class="row"><button class="pri" type="submit">保存并连接</button>
       <button type="button" onclick="scan()">扫描信号</button></div>
   </form>
   <p class="note" id="msg"></p>
@@ -361,10 +382,6 @@ const char PAGE_ADV[] = R"HTML(<!doctype html>
   <div class="hd">附近的 2.4G 信号</div><div id="list"></div>
 </div>
 
-<div class="panel"><div class="hd">系统</div><div class="bd kv" id="sys"></div></div>
-
-<div class="panel"><div class="hd">DNS</div><div class="bd kv" id="dns"></div></div>
-
 <div class="panel"><div class="hd">快捷访问</div><div class="bd">
   <div id="sclist"></div>
   <div class="row" style="margin-top:8px">
@@ -373,6 +390,14 @@ const char PAGE_ADV[] = R"HTML(<!doctype html>
   </div>
   <p class="note" id="scmsg">名称 + 链接，最多 8 条，只接受 http(s)。</p>
 </div></div>
+
+</div><!-- /secBasic -->
+
+<div id="secAdvanced" style="display:none">
+
+<div class="panel"><div class="hd">系统</div><div class="bd kv" id="sys"></div></div>
+
+<div class="panel"><div class="hd">DNS</div><div class="bd kv" id="dns"></div></div>
 
 <div class="panel"><div class="hd">调试</div><div class="bd">
   <div class="row" style="justify-content:space-between;margin-bottom:10px">
@@ -391,7 +416,9 @@ const char PAGE_ADV[] = R"HTML(<!doctype html>
   <p class="note">清除上游 WiFi 与已学习的探针域名，重启后进入配置模式。</p>
 </div></div>
 
-<footer><a href="/">返回门户</a><a href="/diag">诊断</a></footer>
+</div><!-- /secAdvanced -->
+
+<footer><a href="/">返回门户</a><a href="/about">关于</a><a href="/diag">诊断</a></footer>
 </div>
 <script>
 var TOKEN='',WILD=false,HT40=false;
@@ -493,7 +520,7 @@ function render(){
   var b=$('badge');
   b.textContent=g.j.sta?'在线':'上游离线';
   b.className='badge '+(g.j.sta?'ok':'off');
-  $('warn').style.display=g.j.cfg?'':'none';
+  $('warn').style.display=g.j.cfg?'none':'';
   $('wild').textContent=WILD?'已开启':'关闭';
   $('wild').className=WILD?'pri':'';
   $('ht40').textContent=HT40?'已开启':'关闭';
@@ -524,7 +551,17 @@ function tick(){
     render();
   }).catch(function(){});
 }
+var TAB='basic';
+function setTab(t){
+  TAB=t;
+  $('secBasic').style.display=(t==='basic')?'':'none';
+  $('secAdvanced').style.display=(t==='advanced')?'':'none';
+  $('tabBasic').className='tab'+(t==='basic'?' on':'');
+  $('tabAdv').className='tab'+(t==='advanced'?' on':'');
+  try{localStorage.setItem('tab',t);}catch(e){}
+}
 loadSc();tick();setInterval(tick,5000);
+try{setTab(localStorage.getItem('tab')||'basic');}catch(e){setTab('basic');}
 </script>
 </body></html>)HTML";
 

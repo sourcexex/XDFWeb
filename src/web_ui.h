@@ -5,6 +5,6 @@ extern const char XDF_CSS[];
 extern const char PAGE_PORTAL[];
 extern const char PAGE_WELCOME[];
 extern const char PAGE_ABOUT[];
-extern const char PAGE_ADV[];
+extern const char PAGE_SETTINGS[];
 extern const char PAGE_DIAG[];
 extern const char PAGE_SAVED[];

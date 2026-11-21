@@ -154,10 +154,10 @@ static void handleWelcome() {
   server.send_P(200, "text/html; charset=utf-8", PAGE_WELCOME);
 }
 
-static void handleAdv() {
+static void handleSettings() {
   if (!guard()) return;
   server.sendHeader("Cache-Control", "no-store");
-  server.send_P(200, "text/html; charset=utf-8", PAGE_ADV);
+  server.send_P(200, "text/html; charset=utf-8", PAGE_SETTINGS);
 }
 
 static void handleDiag() {
@@ -411,7 +411,8 @@ void web::start() {
 
   server.on("/", handleRoot);
   server.on("/welcome", handleWelcome);
-  server.on("/adv", handleAdv);
+  server.on("/settings", handleSettings);
+  server.on("/adv", handleSettings);   // 旧链接仍然可用
   server.on("/about", handleAbout);
   server.on("/diag", handleDiag);
   server.on("/saved", handleSaved);
