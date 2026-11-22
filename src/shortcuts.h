@@ -2,5 +2,8 @@
 
 #include <Arduino.h>
 
-/* 内置快捷入口：用户不能自定义，改 shortcuts.cpp 里的表即可 */
-String shortcutsFixedRaw();
+/*
+ * 快捷入口表：内容都在 shortcuts.cpp，最后一个参数 true=内置、false=「我的」默认
+ */
+String shortcutsFixedRaw();           /* 内置组 */
+String shortcutsCustomDefaultsRaw();  /* 「我的」的出厂默认（可能为空） */

@@ -3,6 +3,7 @@
 #include <Preferences.h>
 
 #include "config.h"
+#include "shortcuts.h"
 #include "state.h"
 #include "util.h"
 
@@ -20,10 +21,13 @@ void store::load() {
   g_rt.wildMode = prefs.getBool("wild", false);
   g_rt.ht40     = prefs.getBool("ht40", false);
 
-  /* 旧的 sc 里混着内置条目，升级到"内置 + 自定义"两分类时清一次 */
-  if (prefs.getUChar("scv", 0) < 1) {
-    prefs.remove("sc");
-    prefs.putUChar("scv", 1);
+  /* 首次启动（或升级到两分类）时，把「我的」的出厂默认写进 NVS；
+   * 之后一律以 NVS 为准，用户清空就是清空 */
+  if (prefs.getUChar("scv", 0) < 2) {
+    if (prefs.getString("sc", "").length() == 0) {
+      prefs.putString("sc", shortcutsCustomDefaultsRaw());
+    }
+    prefs.putUChar("scv", 2);
   }
   g_rt.cfgShortcuts = prefs.getString("sc", "");
 
@@ -68,7 +72,7 @@ void store::clear() {
   g_rt.cfgExtra = "";
   g_rt.wildMode = false;
   g_rt.ht40     = false;
-  g_rt.cfgShortcuts = "";
+  g_rt.cfgShortcuts = shortcutsCustomDefaultsRaw();
   g_rt.apPass   = XDF_AP_PASS;
 }
 

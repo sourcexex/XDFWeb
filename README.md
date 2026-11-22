@@ -71,22 +71,24 @@
 
 ### 快捷入口分两类
 
-**内置（不可修改）** —— 在 `src/shortcuts.cpp` 的 `DEFAULTS[]` 表里，首页「常用」一栏展示，
-用户在界面上动不了：
+两张「表」其实是同一张，靠最后一位 `builtin` 区分，都在 `src/shortcuts.cpp`：
 
 ```cpp
-static const ShortcutDef DEFAULTS[] = {
-    {"哔哩哔哩", "https://m.bilibili.com/"},
-    {"抖音",     "https://www.douyin.com/"},
-    {"必应",     "https://cn.bing.com/"},
+static const ShortcutDef ENTRIES[] = {
+    {"哔哩哔哩", "https://m.bilibili.com/", true},   // true  = 内置，首页「常用」，用户改不了
+    // {"维基百科", "https://zh.wikipedia.org/", false}, // false = 「我的」的出厂默认，可改
 };
 ```
 
-加一行就多一个入口，改完重新编译即可。
+| 类型 | 展示位置 | 能不能改 | 存哪 |
+|---|---|---|---|
+| `true`（内置） | 首页「常用」 | 只能改源码重新编译 | 直接编进固件 |
+| `false`（我的默认） | 首页「我的」 | 用户可在设置里增删改 | 首次启动写入 NVS |
 
-**我的（可自定义）** —— 用户从「设置 → 快捷访问」自己加，存在 NVS 里，首页「我的」一栏展示。
-最多 8 条、只接受 `http(s)`；全部删掉就只显示内置的那几个。
+**改「我的」的默认内容**：在 `ENTRIES[]` 里加行，最后一位写 `false`，重新编译。
 
+默认值只在**首次启动**（或恢复出厂后）写进 NVS；之后用户在界面上改的、包括清空，都以 NVS 为准。
+想让新默认值重新生效，长按 BOOT 5 秒恢复出厂。
 ### 默认搜索引擎
 
 地址栏里输入的不是网址时，走必应搜索。换引擎改 `src/web_ui.cpp` 首页脚本里的这一行：
