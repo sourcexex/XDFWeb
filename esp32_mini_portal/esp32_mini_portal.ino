@@ -135,6 +135,9 @@ SeedClient seedClients[SEED_CLIENT_MAX];
 // 运行时学习到的额外探针域名（逗号分隔，如设备访问 /generate_204 时记下其 Host）
 String extraProbeHosts;
 bool seedWild = false;    // 串口/调试：强制全劫持
+// ★ 播种状态跨核共享：dnsTask(core0) 读写 seedClients/extraProbeHosts，Web 回调(core1) 也写。
+//   不加保护会堆损坏（String 并发写）→ WebServer 返回 500 / 系统卡死。用独立临界区。
+portMUX_TYPE seedMux = portMUX_INITIALIZER_UNLOCKED;
 
 SeedClient* seedFind(uint32_t ip) {
   for (int i = 0; i < SEED_CLIENT_MAX; i++)
@@ -159,10 +162,12 @@ SeedClient* seedEnsure(uint32_t ip) {
 void seedResetAll() {
   for (int i = 0; i < SEED_CLIENT_MAX; i++) seedClients[i].used = false;
 }
-// 客户端真的访问到网关（任意门户页）：结束播种
+// 客户端真的访问到网关（任意门户页）：结束播种（core1 Web 回调调用，加临界区）
 void seedMarkVisited(const IPAddress& ip) {
+  portENTER_CRITICAL(&seedMux);
   SeedClient* c = seedFind((uint32_t)ip);
   if (c) c->seeded = true;
+  portEXIT_CRITICAL(&seedMux);
 }
 // 判断域名是否额外探针（学习到的），逗号分隔匹配基础域/子域
 bool isExtraProbe(const String& host) {
@@ -193,10 +198,15 @@ void learnProbeHost(const String& hostIn, const String& uri) {
   String h = hostIn; h.trim();
   int colon = h.indexOf(':'); if (colon >= 0) h = h.substring(0, colon);
   if (!h.length() || h.length() > 96) return;
-  if (isExtraProbe(h) || isProbeHost(h)) return;
-  if (extraProbeHosts.length()) extraProbeHosts += ",";
-  extraProbeHosts += h;
-  logf("[CP] 学到探针域名：%s\n", h.c_str());
+  bool learned = false;
+  portENTER_CRITICAL(&seedMux);
+  if (!isExtraProbe(h) && !isProbeHost(h)) {
+    if (extraProbeHosts.length()) extraProbeHosts += ",";
+    extraProbeHosts += h;
+    learned = true;
+  }
+  portEXIT_CRITICAL(&seedMux);
+  if (learned) logf("[CP] 学到探针域名：%s\n", h.c_str());
 }
 
 // 查缓存：命中且未过期返回 true，ip 为 a.b.c.d 顺序的整数
@@ -381,7 +391,8 @@ void onStaGotIp(arduino_event_id_t ev, arduino_event_info_t info) {
   hasUplink = true;
   bool naptOk = WiFi.AP.enableNAPT(true);
   initUpstreamDns();
-  bindUpstream();
+  // 注意：不在这里 bindUpstream()。dnsOut 只在 dnsTask(core0) 内 begin 一次；
+  // 从事件回调（core1）重建会 stop() 掉 core0 正在用的 socket，导致转发全失败。
   lastUpCh = WiFi.channel();   // 记下成功信道，重连时直连、不再全信道扫描打断射频
   consecAuthFail = 0;   // 连上了，清零「连续认证失败」计数
   uplinkRetryAt = 0;    // 连上了，取消退避重试
@@ -694,7 +705,9 @@ void probeResponse() {
   // 探测请求打到本板 = 客户端正在做联网检测：标记已见门户（结束播种），并学习这个探针域名
   seedMarkVisited(web.client().remoteIP());
   learnProbeHost(web.hostHeader(), web.uri());
-  web.sendHeader("Location", "/", true);
+  // 必须用绝对 URL：相对 "/" 会让 Chrome/Windows CNA 带着探测域名 Host 重新解析，
+  // 在部分客户端上形成 302 循环 → 渲染成 HTTP 500。直接指到板子 IP 一跳到位。
+  web.sendHeader("Location", "http://192.168.4.1/", true);
   web.sendHeader("Cache-Control", "no-store");
   web.send(302, "text/plain", "");
 }
@@ -1001,6 +1014,9 @@ void handleLogs() {
 }
 
 // ===================== DNS 转发核心（已验证稳定）=====================
+// dnsUp[] 由 core1（setup / 事件）写、dnsTask(core0) 读；IPAddress 逐字节写有 torn read 风险，
+// 用独立临界区保护（不能复用 logMux：那是给 logBuf 的，避免长时间关中断）。
+portMUX_TYPE dnsUpMux = portMUX_INITIALIZER_UNLOCKED;
 uint16_t dnsId(const uint8_t* p, int n) {
   return n >= 2 ? (uint16_t)((p[0] << 8) | p[1]) : 0;
 }
@@ -1010,23 +1026,25 @@ void addUpstream(IPAddress ip) {
   if (dnsUpCount < DNS_UP_MAX) dnsUp[dnsUpCount++] = ip;
 }
 void initUpstreamDns() {
+  // 先在临界区外取网络 API 的值（lwIP 调用不可在关中断的临界区内做）
+  IPAddress d0 = WiFi.dnsIP(0), d1 = WiFi.dnsIP(1), gw = WiFi.gatewayIP();
+  portENTER_CRITICAL(&dnsUpMux);
   dnsUpCount = 0; dnsUpIdx = 0; dnsFailStreak = 0;
-  addUpstream(WiFi.dnsIP(0));
-  addUpstream(WiFi.dnsIP(1));
-  addUpstream(WiFi.gatewayIP());
+  addUpstream(d0);
+  addUpstream(d1);
+  addUpstream(gw);
   addUpstream(IPAddress(223, 5, 5, 5));
   addUpstream(IPAddress(119, 29, 29, 29));
   addUpstream(IPAddress(8, 8, 8, 8));
+  portEXIT_CRITICAL(&dnsUpMux);
 }
-// 转发 socket 绑 STA 本地 IP，双模下出向才走 STA 口（而不是 AP 口，AP 口无外网路由）
+// ★ 转发 socket 只在 dnsTask（core0）内 begin 一次，绝不在 core1/事件回调里调用。
+//   历史 bug：setup 与 onStaGotIp 都跨核调 dnsOut.begin()，而 begin() 内部先 stop() 掉
+//   正在被 core0 的 dnsTask 使用的 socket → 之后 endPacket() 全部失败（日志"三路全失败"）。
+//   绑 0.0.0.0（不绑 STA IP）：参考 XDFWeb 的成熟实现，lwIP 会按目标地址自动选 STA 口出向；
+//   绑死 STA IP 在 STA 重连换 IP 后 socket 就失效，也是"先成功后全失败"的诱因之一。
 void bindUpstream() {
-  if (uint32_t(WiFi.localIP()) != 0) {
-    if (dnsOut.begin(WiFi.localIP(), 49152))
-      logf("[CP] 转发 socket 已绑到 STA %s:49152（出向走 STA 口）\n", WiFi.localIP().toString().c_str());
-    else dnsOut.begin(49152);
-  } else {
-    dnsOut.begin(49152);
-  }
+  dnsOut.begin(49152);   // 绑 ANY:49152；只应在 dnsTask 内调用
 }
 void sendDnsToClient(const IPAddress& who, uint16_t port, const uint8_t* buf, int n) {
   dnsIn.beginPacket(who, port);
@@ -1083,6 +1101,10 @@ int buildCachedReply(const uint8_t* q, int qend, uint32_t ip, uint8_t* out, int 
 // DNS 任务主体：独立跑在 core 0（不再占用 loop/core1），避免 Web 服务与 DNS 抢核拖慢转发。
 // 借鉴 XDFWeb：同一次查询并发发给前 3 个上级 DNS，谁先回包用谁（消除「超时才切换」的等待）。
 void dnsTask(void* /*arg*/) {
+  // 转发 socket 只在这里（core0）begin 一次。绑 ANY 让 lwIP 按目标自动选 STA 口出向，
+  // STA 重连换 IP 也不影响；绝不在 setup/事件回调里跨核重建它。
+  bindUpstream();
+  logf("[CP] DNS 转发 socket 已在任务内启动（core0, ANY:49152）\n");
   for (;;) {
   // 1) 上级响应：事务号高 4 位＝在途槽位，回送前还原客户端原 ID
   //    三路竞速下，同一个 proxyId 发给多个上级：第一个回的匹配成功并清槽，其余因 active=false 被丢弃。
@@ -1133,13 +1155,20 @@ void dnsTask(void* /*arg*/) {
     // ★ 客户端播种（借鉴 XDFWeb）：新设备接入后，前 N 条查询（或 M 秒内）强制答成门户 IP，
     //   保证各厂商「猜不到的探针域名」也一定看到门户 → 系统必然弹窗。设备一旦真访问了门户
     //   （seedMarkVisited 由 Web 层置位）就结束播种，转入正常转发，不影响上网。
-    SeedClient* sc = seedFind((uint32_t)who);
-    if (!sc) sc = seedEnsure((uint32_t)who);
-    bool seeding = seedShouldHijack(sc->seeded, sc->qcount, sc->firstMs, millis(), seedWild);
-    if (seeding && act == DNS_FORWARD && !isProbeHost(host) && !isExtraProbe(host)) {
-      act = DNS_LOCAL;
-      sc->qcount++;
+    bool seeding = false;
+    portENTER_CRITICAL(&seedMux);
+    {
+      SeedClient* sc = seedFind((uint32_t)who);
+      if (!sc) sc = seedEnsure((uint32_t)who);
+      seeding = seedShouldHijack(sc->seeded, sc->qcount, sc->firstMs, millis(), seedWild);
+      // 与原逻辑等价：处于播种窗口 + 普通转发域名 → 劫持到门户并计数
+      if (seeding && act == DNS_FORWARD && !isProbeHost(host) && !isExtraProbe(host)) {
+        sc->qcount++;
+      } else {
+        seeding = false;   // 探针/已访问/超窗：不劫持
+      }
     }
+    portEXIT_CRITICAL(&seedMux);
     // DNS 逐条日志默认关闭：后台服务（steam/epicgames/...）每秒几十条，同步串口写会阻塞 loop，
     // 拉低整个转发链路。需要排查时串口发 LOG=1 打开。
     if (verboseLog) {
@@ -1187,10 +1216,15 @@ void dnsTask(void* /*arg*/) {
     if (fn > 0) {
       // ★ 三路并发竞速：同一事务号同时发给前 3 个上级，谁先回包用谁。
       //   消除了旧逻辑「发给单个 → 超时 → 切换 → 再试」的秒级等待（日志里大量"连续超时切换"的根因）。
-      int raceN = dnsUpCount < 3 ? dnsUpCount : 3;
+      // 在临界区内把候选拷到本地，避免 core1 的 initUpstreamDns() 并发改写导致 torn read
+      IPAddress race[3]; int raceN = 0;
+      portENTER_CRITICAL(&dnsUpMux);
+      int nc = dnsUpCount < 3 ? dnsUpCount : 3;
+      for (int u = 0; u < nc; u++) race[raceN++] = dnsUp[u];
+      portEXIT_CRITICAL(&dnsUpMux);
       int sentOk = 0;
       for (int u = 0; u < raceN; u++) {
-        dnsOut.beginPacket(dnsUp[u], 53);
+        dnsOut.beginPacket(race[u], 53);
         dnsOut.write(fwd, fn);
         if (dnsOut.endPacket()) sentOk++;
       }
@@ -1202,6 +1236,14 @@ void dnsTask(void* /*arg*/) {
                (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str());
         lastSendErrLog = t;
         dnsPend[slot].active = false;
+        // 连续 5 次三路全失败：可能 socket/lwIP 状态异常，在本任务(core0)内重建转发 socket。
+        // 这是唯一允许重建的位置——同核心内 stop/begin 不会打断正在使用的 dnsTask。
+        if (++dnsFailStreak >= 5) {
+          dnsFailStreak = 0;
+          dnsOut.stop();
+          bool reOk = dnsOut.begin(49152);
+          logf("[CP] DNS 转发 socket 在本任务内重建：%s\n", reOk ? "成功" : "失败");
+        }
       }
     }
   }
@@ -1279,7 +1321,7 @@ void uplinkTick() {
   // 绝不主动调 WiFi.begin() 重连（AP_STA 单射频下每次重连扫描都会打断 AP 信标 → 热点又没了）。
   if (now && !hasUplink) {
     hasUplink = true;
-    WiFi.AP.enableNAPT(true); initUpstreamDns(); bindUpstream();
+    WiFi.AP.enableNAPT(true); initUpstreamDns();
     logf("[CP] 兜底：检测到已连上但 NAPT 未开，已补开\n");
   }
   if (now) {
@@ -1361,15 +1403,20 @@ void runCommand(String line) {
   } else if (line == "LOG=0") {
     verboseLog = false; logf("[CFG] DNS 详细日志=关（默认）\n");
   } else if (line == "SEED=1") {
-    seedWild = true; seedResetAll();
+    portENTER_CRITICAL(&seedMux); seedWild = true; seedResetAll(); portEXIT_CRITICAL(&seedMux);
     logf("[CFG] 播种：强制全劫持开（调试用，客户端仍访问不到外网）\n");
   } else if (line == "SEED=0") {
-    seedWild = false; seedResetAll();
+    portENTER_CRITICAL(&seedMux); seedWild = false; seedResetAll(); portEXIT_CRITICAL(&seedMux);
     logf("[CFG] 播种：恢复默认（仅新客户端前 %d 条查询劫持）\n", SEED_MAX_Q);
   } else if (line == "SEED?") {
-    int act = 0; for (int i = 0; i < SEED_CLIENT_MAX; i++) if (seedClients[i].used) act++;
+    int act = 0; String learned;
+    portENTER_CRITICAL(&seedMux);
+    for (int i = 0; i < SEED_CLIENT_MAX; i++) if (seedClients[i].used) act++;
+    learned = extraProbeHosts;
+    bool wildNow = seedWild;
+    portEXIT_CRITICAL(&seedMux);
     logf("[CFG] 播种客户端 %d 台 | 强制全劫持=%s | 学到的探针=%s\n", act,
-         seedWild ? "开" : "关", extraProbeHosts.length() ? extraProbeHosts.c_str() : "(无)");
+         wildNow ? "开" : "关", learned.length() ? learned.c_str() : "(无)");
   } else if (line == "RESET") {
     clearConfig(); logf("[CFG] OK 已恢复出厂默认\n");
   } else if (line == "REBOOT") {
@@ -1473,7 +1520,7 @@ void setup() {
 
   initUpstreamDns();
   if (!dnsIn.begin(apIP, DNS_PORT)) logf("[CP] 致命：DNS 53 端口绑定失败\n");
-  bindUpstream();
+  // 不在此 bindUpstream()：转发 socket 由 dnsTask 在自己核心内 begin，避免跨核重建。
   logf("[CP] DNS 服务就绪（独立任务/core0 + 三路竞速 + 客户端播种）| 上级候选 %d 个 | 首选 %s\n",
        dnsUpCount, dnsUpCount ? dnsUp[0].toString().c_str() : "(无)");
   // DNS 独立任务钉 core 0：从 loop/core1 移走，避免和 WebServer/lwIP 抢核拖慢数据转发。
@@ -1545,7 +1592,9 @@ void setup() {
   web.onNotFound([]() {
     // 无论是否放行，未知路径（含系统的联网探测）一律 302 到门户，保持"有门户"状态、弹窗不自动关。
     // 放行状态只影响 DNS 转发（正常上网），不影响这里对探测的应答。
-    web.sendHeader("Location", "/", true);
+    // 绝对 URL：避免 CNA 用探测域名 Host 再解析 "/" 造成循环/500。
+    seedMarkVisited(web.client().remoteIP());
+    web.sendHeader("Location", "http://192.168.4.1/", true);
     web.sendHeader("Cache-Control", "no-store");
     web.send(302, "text/plain", "");
   });
