@@ -21,6 +21,7 @@
 #include "shortcuts.h"
 #include "state.h"
 #include "store.h"
+#include "util.h"
 #include "web_ui.h"
 
 static WebServer server(80);
@@ -31,7 +32,6 @@ static uint8_t httpLogIdx = 0, httpLogCnt = 0;
 static uint32_t httpTotal = 0;
 
 static uint8_t speedBuf[XDF_SPEED_CHUNK];
-static bool    scanBusy = false;
 
 /* ---------------- 工具 ---------------- */
 
@@ -246,46 +246,27 @@ static void handleToken() {
 }
 
 /*
- * 扫描 WiFi
+ * WiFi 扫描（异步）
  *
- * scanNetworks() 失败时返回 -1（上一轮还没结束）或 -2（驱动报错），
- * 以前直接用 `i < n` 循环，负数时一条都不输出 —— 表现就是"什么都扫不出来"。
- * 现在：失败重试、按 SSID 去重、按信号排序，并把错误如实带回前端。
+ * 同步扫描会把 Web 服务堵住 3-8 秒，热点也跟着中断；期间任何请求都进不来。
+ * 改成后台跑：POST /api/scan 立即返回，前端轮询 /api/scan/result。
+ *   idle → running → done / failed
+ * 驱动失败（-1 上一轮没结束 / -2 报错）会如实带回去，不再伪装成"没有信号"。
  */
-static void handleScan() {
-  if (!guard()) return;
+enum : uint8_t { SCAN_IDLE = 0, SCAN_RUNNING = 1, SCAN_DONE = 2, SCAN_FAILED = 3 };
 
-  if (scanBusy) {
-    server.send(200, "application/json",
-                "{\"ok\":0,\"err\":\"扫描正在进行，请稍候\",\"nets\":[]}");
-    return;
-  }
-  scanBusy = true;
+static uint8_t  scanState   = SCAN_IDLE;
+static uint32_t scanStartMs = 0;
+static String   scanJson    = "[]";
 
-  int16_t n = -2;
-  for (int attempt = 0; attempt < 3; attempt++) {
-    if (attempt) delay(300);
-    n = WiFi.scanNetworks(false, false, false, 300);
-    if (n >= 0) break;
-    LOGW("web", "扫描失败 n=%d（第 %d 次）", (int)n, attempt + 1);
-  }
-
-  if (n < 0) {
-    WiFi.scanDelete();
-    scanBusy = false;
-    LOGE("web", "连续 3 次扫描失败");
-    server.send(200, "application/json",
-                "{\"ok\":0,\"err\":\"扫描失败，请重试\",\"nets\":[]}");
-    return;
-  }
-
-  /* 同一个 SSID 可能有多个 AP（mesh/多频），只留信号最强的那条 */
+/* 同名 SSID 只留信号最强的，按信号从强到弱排 */
+static String buildScanJson(int16_t n) {
   static struct { String ssid; int rssi; bool enc; } hits[XDF_SCAN_MAX];
   int hc = 0;
 
   for (int i = 0; i < n; i++) {
     String s = WiFi.SSID(i);
-    s.trim();
+    s = trimAscii(s);
     if (s.length() == 0) continue;          // 隐藏网络：没名字，选不了
 
     int  r = WiFi.RSSI(i);
@@ -305,7 +286,6 @@ static void handleScan() {
     }
   }
 
-  /* 插入排序：信号强的排前面 */
   for (int i = 1; i < hc; i++) {
     for (int j = i; j > 0 && hits[j].rssi > hits[j - 1].rssi; j--) {
       auto tmp = hits[j];
@@ -314,7 +294,7 @@ static void handleScan() {
     }
   }
 
-  String out = "{\"ok\":1,\"nets\":[";
+  String out = "[";
   for (int i = 0; i < hc; i++) {
     if (i) out += ',';
     out += "{\"ssid\":\"";
@@ -325,13 +305,96 @@ static void handleScan() {
     out += (hits[i].enc ? "1" : "0");
     out += '}';
   }
-  out += "]}";
+  out += ']';
+  return out;
+}
 
+/* 由 web::loop() 每轮驱动一次，不占用请求线程 */
+static void scanTick() {
+  if (scanState != SCAN_RUNNING) return;
+
+  int16_t n = WiFi.scanComplete();
+
+  if (n == WIFI_SCAN_RUNNING) {
+    if (elapsed(scanStartMs, 15000)) {      // 驱动不响应时兜底
+      LOGW("web", "扫描超时（15s），放弃本次");
+      WiFi.scanDelete();
+      scanState = SCAN_FAILED;
+      scanJson = "[]";
+    }
+    return;
+  }
+
+  if (n < 0) {
+    LOGE("web", "扫描失败 n=%d", (int)n);
+    WiFi.scanDelete();
+    scanState = SCAN_FAILED;
+    scanJson = "[]";
+    return;
+  }
+
+  scanJson = buildScanJson(n);
   WiFi.scanDelete();
-  scanBusy = false;
+  scanState = SCAN_DONE;
+  LOGI("web", "扫描完成：驱动报告 %d 个 AP", (int)n);
 
-  LOGI("web", "扫描完成：%d 个 AP，去重后 %d 个 SSID", (int)n, hc);
-  server.send(200, "application/json", out);
+  /* 扫描要切信道，可能把上游连接搞断；断了就立刻补一次 */
+  if (g_rt.cfgSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
+    LOGW("web", "扫描后上游掉线，触发重连");
+    gw::requestReconnect();
+  }
+}
+
+static void handleScan() {
+  if (!guard()) return;
+
+  if (scanState == SCAN_RUNNING) {
+    server.send(200, "application/json", "{\"ok\":1,\"state\":\"running\"}");
+    return;
+  }
+
+  int16_t r = WiFi.scanNetworks(true, false, false, 300);   // async = true
+  if (r == WIFI_SCAN_RUNNING) {
+    scanState = SCAN_RUNNING;
+    scanStartMs = millis();
+    scanJson = "[]";
+    LOGI("web", "开始扫描 WiFi");
+    server.send(200, "application/json", "{\"ok\":1,\"state\":\"running\"}");
+    return;
+  }
+
+  if (r < 0) {
+    LOGE("web", "无法启动扫描 n=%d", (int)r);
+    server.send(200, "application/json",
+                "{\"ok\":0,\"err\":\"扫描启动失败，请重试\"}");
+    return;
+  }
+
+  /* 少数情况下异步接口也会直接带结果回来 */
+  scanJson = buildScanJson(r);
+  WiFi.scanDelete();
+  scanState = SCAN_DONE;
+  server.send(200, "application/json", "{\"ok\":1,\"state\":\"done\"}");
+}
+
+static void handleScanResult() {
+  if (!guard()) return;
+
+  scanTick();
+
+  const char *st = "idle";
+  if (scanState == SCAN_RUNNING)      st = "running";
+  else if (scanState == SCAN_DONE)    st = "done";
+  else if (scanState == SCAN_FAILED)  st = "failed";
+
+  String j = "{\"state\":\"";
+  j += st;
+  j += "\",\"nets\":";
+  j += scanJson;
+  j += '}';
+
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
 }
 
 static void handleUpstream() {
@@ -531,6 +594,7 @@ void web::start() {
   server.on("/api/state", handleState);
   server.on("/api/token", handleToken);
   server.on("/api/scan", handleScan);
+  server.on("/api/scan/result", handleScanResult);
   server.on("/api/selftest/result", handleSelfTestResult);
   server.on("/api/log/dns", handleLogDns);
   server.on("/api/log/http", handleLogHttp);
@@ -553,4 +617,5 @@ void web::start() {
 
 void web::loop() {
   server.handleClient();
+  scanTick();
 }

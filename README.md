@@ -104,7 +104,8 @@ var SEARCH='https://cn.bing.com/search?q=';
 | GET | `/api/state` | 全部状态（JSON） |
 | GET / POST | `/api/shortcuts` | 读取 / 保存快捷入口（保存需 token） |
 | GET | `/api/token` | 取 CSRF token |
-| GET | `/api/scan` | 扫描 2.4G 信号（会短暂影响热点） |
+| POST | `/api/scan` | 启动一次异步扫描，立即返回 running |
+| GET | `/api/scan/result` | 轮询扫描结果：`state` = running / done / failed |
 | POST | `/api/upstream` | 保存上游（需 token） |
 | POST | `/api/apppass` | 修改本机热点密码（需 token） |
 | POST | `/api/factory` | 恢复出厂（需 token） |

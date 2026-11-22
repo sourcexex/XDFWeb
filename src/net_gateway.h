@@ -12,4 +12,7 @@ void beginUpstream(const String &ssid, const String &pass);
 
 /* 改完热点密码后重新下发配置（已连接的客户端会掉线） */
 void reapplyAp();
+
+/* 立刻尝试重连上游（跳过退避等待），扫描后上游掉线时用 */
+void requestReconnect();
 }  // namespace gw

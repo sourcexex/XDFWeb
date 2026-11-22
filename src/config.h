@@ -11,7 +11,6 @@
 
 /* 时间（毫秒） */
 #define XDF_STA_WAIT_MS   8000UL
-#define XDF_STA_RETRY_MS  15000UL
 #define XDF_SEED_MS       20000UL
 #define XDF_REBOOT_DELAY  1200UL
 

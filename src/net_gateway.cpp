@@ -11,8 +11,12 @@
 #include "state.h"
 #include "store.h"
 
-static uint32_t staRetryAt = 0;
 static int      lastClients = -1;
+static uint8_t  failCount = 0;
+static uint32_t nextTryAt = 0;
+
+/* 断线重连退避：5s → 10s → 20s → 30s（封顶），连上即清零 */
+static const uint32_t BACKOFF_MS[] = {5000, 10000, 20000, 30000};
 
 static String buildApSsid() {
   uint64_t mac = ESP.getEfuseMac();
@@ -114,6 +118,8 @@ static void finishUpstream() {
   }
 
   g_rt.staConnected = true;
+  failCount = 0;
+  nextTryAt = 0;
 }
 
 void gw::beginUpstream(const String &ssid, const String &pass) {
@@ -131,6 +137,8 @@ void gw::beginUpstream(const String &ssid, const String &pass) {
   WiFi.begin(ssid.c_str(), pass.c_str());
   g_rt.staConnecting = true;
   g_rt.staConnectAt = millis();
+  failCount = 0;
+  nextTryAt = 0;
   LOGI("net", "正在连上游 %s", ssid.c_str());
 }
 
@@ -184,24 +192,40 @@ void gw::loop() {
       finishUpstream();
     } else if (elapsed(g_rt.staConnectAt, 20000)) {
       g_rt.staConnecting = false;
-      LOGW("net", "连上游超时（20s）");
+      LOGW("net", "连上游超时（20s），转入后台重试");
     }
-  } else if (g_rt.cfgSsid.length() > 0) {
-    /* 上游掉线重连 */
-    if (WiFi.status() == WL_CONNECTED) {
-      if (!g_rt.staConnected) {
-        g_rt.staConnected = true;
-        LOGI("net", "上游恢复");
-      }
-    } else {
-      if (g_rt.staConnected) {
-        g_rt.staConnected = false;
-        LOGW("net", "上游断开");
-      }
-      if (reached(staRetryAt)) {
-        staRetryAt = millis() + XDF_STA_RETRY_MS;
+    return;
+  }
+
+  if (g_rt.cfgSsid.length() == 0) {
+    /* 配置模式：没有上游，不用重连 */
+  } else if (WiFi.status() == WL_CONNECTED) {
+    if (!g_rt.staConnected) {
+      g_rt.staConnected = true;
+      LOGI("net", "上游恢复");
+    }
+    failCount = 0;            // 连上了就把退避清零
+  } else {
+    if (g_rt.staConnected) {
+      g_rt.staConnected = false;
+      failCount = 0;
+      LOGW("net", "上游断开，开始重连");
+    }
+    if (reached(nextTryAt)) {
+      /* 前几次用 reconnect()（便宜）；连续失败说明驱动可能已放弃，重新 begin() */
+      if (failCount > 0 && (failCount % 3) == 0) {
+        LOGI("net", "第 %d 次重试，改用 begin() 重新发起", failCount + 1);
+        WiFi.disconnect(false, false);
+        WiFi.begin(g_rt.cfgSsid.c_str(), g_rt.cfgPass.c_str());
+      } else {
+        LOGD("net", "第 %d 次重连（reconnect）", failCount + 1);
         WiFi.reconnect();
       }
+
+      uint8_t idx = failCount < 3 ? failCount : 3;
+      uint32_t delayMs = BACKOFF_MS[idx];
+      failCount++;
+      nextTryAt = millis() + delayMs;
     }
   }
 
@@ -212,4 +236,9 @@ void gw::loop() {
     if (now == 0) dns::clientsReset();
     lastClients = now;
   }
+}
+
+void gw::requestReconnect() {
+  failCount = 0;
+  nextTryAt = 0;      // 下一轮 loop 立刻尝试
 }

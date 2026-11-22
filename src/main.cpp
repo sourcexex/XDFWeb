@@ -77,6 +77,7 @@ void setup() {
 
   WiFi.persistent(false);
   WiFi.setSleep(false);
+  WiFi.setAutoReconnect(false);  // 重连由 gw::loop 统一调度，避免和驱动抢
   WiFi.setScanTimeout(8000);   // 扫描卡住时最多阻塞 8 秒，别让 Web 服务僵死
 
   gw::start();

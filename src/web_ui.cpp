@@ -325,17 +325,21 @@ function post(u,d){
 }
 function scan(){
   var box=$('list');
-  box.innerHTML='<div class="item muted">扫描中…约 3-5 秒，热点可能短暂中断</div>';
+  box.innerHTML='<div class="item muted">扫描中…约 3-5 秒，期间热点可能短暂中断</div>';
   fetch('/api/scan',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
-    box.innerHTML='';
     if(!j||!j.ok){
-      box.innerHTML='<div class="item muted">'+(j&&j.err?j.err:'扫描失败')+'，请再点一次「扫描」</div>';
+      box.innerHTML='<div class="item muted">'+(j&&j.err?j.err:'扫描启动失败')+'，请再点一次「扫描」</div>';
       return;
     }
-    if(!j.nets||!j.nets.length){
-      box.innerHTML='<div class="item muted">附近没扫到 2.4G 信号，也可以直接手动输入名称</div>';
-      return;
-    }
+    pollScan(box,0);
+  }).catch(function(){box.innerHTML='<div class="item muted">请求失败，请重试</div>';});
+}
+function pollScan(box,tries){
+  fetch('/api/scan/result',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    if(j.state==='running'&&tries<25){setTimeout(function(){pollScan(box,tries+1)},400);return;}
+    box.innerHTML='';
+    if(j.state==='failed'){box.innerHTML='<div class="item muted">扫描失败，请再点一次「扫描」</div>';return;}
+    if(!j.nets||!j.nets.length){box.innerHTML='<div class="item muted">附近没扫到 2.4G 信号，也可以直接手动输入名称</div>';return;}
     j.nets.forEach(function(n){
       var d=document.createElement('div');d.className='item';
       var s=document.createElement('span');s.textContent=n.ssid||'(未命名)';
@@ -620,17 +624,21 @@ function save(e){
 function scan(){
   $('scanPanel').style.display='';
   var box=$('list');
-  box.innerHTML='<div class="item muted">扫描中…约 3-5 秒，热点可能短暂中断</div>';
+  box.innerHTML='<div class="item muted">扫描中…约 3-5 秒，期间热点可能短暂中断</div>';
   fetch('/api/scan',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
-    box.innerHTML='';
     if(!j||!j.ok){
-      box.innerHTML='<div class="item muted">'+(j&&j.err?j.err:'扫描失败')+'，请再点一次「扫描」</div>';
+      box.innerHTML='<div class="item muted">'+(j&&j.err?j.err:'扫描启动失败')+'，请再点一次「扫描」</div>';
       return;
     }
-    if(!j.nets||!j.nets.length){
-      box.innerHTML='<div class="item muted">附近没扫到 2.4G 信号，也可以直接手动输入名称</div>';
-      return;
-    }
+    pollScan(box,0);
+  }).catch(function(){box.innerHTML='<div class="item muted">请求失败，请重试</div>';});
+}
+function pollScan(box,tries){
+  fetch('/api/scan/result',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+    if(j.state==='running'&&tries<25){setTimeout(function(){pollScan(box,tries+1)},400);return;}
+    box.innerHTML='';
+    if(j.state==='failed'){box.innerHTML='<div class="item muted">扫描失败，请再点一次「扫描」</div>';return;}
+    if(!j.nets||!j.nets.length){box.innerHTML='<div class="item muted">附近没扫到 2.4G 信号，也可以直接手动输入名称</div>';return;}
     j.nets.forEach(function(n){
       var d=document.createElement('div');d.className='item';
       var s=document.createElement('span');s.textContent=n.ssid||'(未命名)';
