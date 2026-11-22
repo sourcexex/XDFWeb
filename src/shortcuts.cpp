@@ -20,9 +20,9 @@ struct ShortcutDef {
 };
 
 static const ShortcutDef ENTRIES[] = {
-    {"Solution 论坛",   "https://solution.sourcex.dpdns.org/",      true},
-    {"XdFopt 论坛",     "https://xdf.yuelunovo.dpdns.org/",         true},
-    {"XDF虚拟号列表",   "https://sourcexex.github.io/XDFVAScanner/", true},
+    {"Solution 论坛",   "https://solution.sourcex.dpdns.org/",      false},
+    {"XdFopt 论坛",     "https://xdf.yuelunovo.dpdns.org/",         false},
+    {"XDF虚拟号列表",   "https://sourcexex.github.io/XDFVAScanner/", false},
     {"哔哩哔哩",        "https://m.bilibili.com/",                  true},
     {"必应",            "https://cn.bing.com/",                     true},
     {"DeepSeek",        "https://www.deepseek.com/",                true},
