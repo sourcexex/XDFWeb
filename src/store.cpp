@@ -3,8 +3,8 @@
 #include <Preferences.h>
 
 #include "config.h"
-#include "shortcuts.h"
 #include "state.h"
+#include "util.h"
 
 static Preferences prefs;
 static const char *NS = "xdfweb";
@@ -20,10 +20,12 @@ void store::load() {
   g_rt.wildMode = prefs.getBool("wild", false);
   g_rt.ht40     = prefs.getBool("ht40", false);
 
-  g_rt.cfgShortcuts = prefs.getString("sc", "");
-  if (g_rt.cfgShortcuts.length() == 0) {
-    g_rt.cfgShortcuts = shortcutsDefaultRaw();
+  /* 旧的 sc 里混着内置条目，升级到"内置 + 自定义"两分类时清一次 */
+  if (prefs.getUChar("scv", 0) < 1) {
+    prefs.remove("sc");
+    prefs.putUChar("scv", 1);
   }
+  g_rt.cfgShortcuts = prefs.getString("sc", "");
 
   g_rt.apPass = prefs.getString("appass", "");
   if (g_rt.apPass.length() < 8) {
@@ -32,8 +34,7 @@ void store::load() {
 }
 
 String store::normalizeExtra(const String &in) {
-  String s = in;
-  s.trim();
+  String s = trimAscii(in);
   s.toLowerCase();
   s.replace(" ", "");
   if (s.length() > XDF_EXTRA_MAX) s = s.substring(0, XDF_EXTRA_MAX);
@@ -41,8 +42,7 @@ String store::normalizeExtra(const String &in) {
 }
 
 bool store::saveUpstream(const String &ssid, const String &pass, const String &extra) {
-  String s = ssid;
-  s.trim();
+  String s = trimAscii(ssid);
 
   /* 校验：宁可拒绝，也不要把垃圾写进 NVS 让设备连不上 */
   if (s.length() == 0 || s.length() > XDF_SSID_MAX) return false;
@@ -68,7 +68,7 @@ void store::clear() {
   g_rt.cfgExtra = "";
   g_rt.wildMode = false;
   g_rt.ht40     = false;
-  g_rt.cfgShortcuts = shortcutsDefaultRaw();
+  g_rt.cfgShortcuts = "";
   g_rt.apPass   = XDF_AP_PASS;
 }
 
@@ -82,8 +82,8 @@ void store::setHt40(bool on) {
   prefs.putBool("ht40", on);
 }
 
-bool store::addProbeHost(const String &hostIn) {  String h = hostIn;
-  h.trim();
+bool store::addProbeHost(const String &hostIn) {
+  String h = trimAscii(hostIn);
   h.toLowerCase();
 
   if (h.length() == 0 || h.length() > XDF_HOST_MAX) return false;
@@ -116,7 +116,7 @@ bool store::saveShortcuts(const String &raw) {
 
     String line = raw.substring(pos, nl);
     pos = nl + 1;
-    line.trim();
+    line = trimAscii(line);
     if (line.length() == 0) continue;
 
     int tab = line.indexOf('\t');
@@ -124,8 +124,8 @@ bool store::saveShortcuts(const String &raw) {
 
     String name = line.substring(0, tab);
     String url  = line.substring(tab + 1);
-    name.trim();
-    url.trim();
+    name = trimAscii(name);
+    url = trimAscii(url);
 
     if (name.length() == 0 || url.length() == 0) continue;
     if (url.length() > XDF_SC_URL_MAX) continue;
@@ -139,7 +139,8 @@ bool store::saveShortcuts(const String &raw) {
     kept++;
   }
 
-  if (kept == 0) return false;   // 不允许保存成空列表
+  /* 清空是合法的（用户可能只想留内置的那几个）；但填了东西却一条都不合法要报错 */
+  if (kept == 0 && trimAscii(raw).length() > 0) return false;
 
   g_rt.cfgShortcuts = out;
   prefs.putString("sc", out);
@@ -148,8 +149,7 @@ bool store::saveShortcuts(const String &raw) {
 
 /* 热点密码：WPA2 规定 8-63 位可打印 ASCII；改错会被挡在门外，所以校验从严 */
 bool store::saveApPass(const String &pass) {
-  String p = pass;
-  p.trim();
+  String p = trimAscii(pass);
   if (p.length() < 8 || p.length() > 63) return false;
   for (size_t i = 0; i < p.length(); i++) {
     char c = p[i];

@@ -2,5 +2,5 @@
 
 #include <Arduino.h>
 
-/* 默认快捷入口：想改默认值，改 shortcuts.cpp 里的表就行，页面不用动 */
-String shortcutsDefaultRaw();
+/* 内置快捷入口：用户不能自定义，改 shortcuts.cpp 里的表即可 */
+String shortcutsFixedRaw();

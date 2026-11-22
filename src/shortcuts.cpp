@@ -15,15 +15,16 @@ struct ShortcutDef {
 static const ShortcutDef DEFAULTS[] = {
     {"Solution 论坛", "https://solution.sourcex.dpdns.org/"},
     {"XdFopt 论坛", "https://xdf.yuelunovo.dpdns.org/"},
+    {"XDF虚拟号列表", "https://sourcexex.github.io/XDFVAScanner/"},
     {"哔哩哔哩", "https://m.bilibili.com/"},
-    {"抖音", "https://www.douyin.com/"},
     {"必应", "https://cn.bing.com/"},
+    {"DeepSeek", "https://www.deepseek.com/"}
 };
 
 static const uint8_t DEFAULT_COUNT = sizeof(DEFAULTS) / sizeof(DEFAULTS[0]);
 
 /* 拼成 "名称\t地址\n名称\t地址" 的紧凑格式，跟 NVS 里存的格式一致 */
-String shortcutsDefaultRaw() {
+String shortcutsFixedRaw() {
   String out;
   out.reserve(256);
   for (uint8_t i = 0; i < DEFAULT_COUNT; i++) {

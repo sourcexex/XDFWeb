@@ -18,6 +18,7 @@
 #include "log.h"
 #include "logo.h"
 #include "net_gateway.h"
+#include "shortcuts.h"
 #include "state.h"
 #include "store.h"
 #include "web_ui.h"
@@ -412,10 +413,12 @@ static void handleSelfTestStart() {
   server.send(200, "application/json", "{\"ok\":1}");
 }
 
-/* 快捷入口：GET 返回当前列表，POST 覆盖保存 */
+/* 快捷入口：内置一批（不可改）+ 用户自定义一批（存 NVS） */
 static void handleShortcuts() {
   if (!guard()) return;
-  String j = "{\"raw\":\"";
+  String j = "{\"fixed\":\"";
+  j += jsonEsc(shortcutsFixedRaw());
+  j += "\",\"custom\":\"";
   j += jsonEsc(g_rt.cfgShortcuts);
   j += "\"}";
   server.sendHeader("Cache-Control", "no-store");
@@ -427,12 +430,12 @@ static void handleShortcutsSave() {
   if (!tokenOk()) { denyToken(); return; }
 
   if (!store::saveShortcuts(server.arg("sc"))) {
+    LOGW("web", "保存快捷入口被拒：有条目不是 http(s) 链接");
     server.send(400, "application/json",
-                "{\"ok\":0,\"err\":\"至少保留一个 http(s) 入口\"}");
-    LOGW("web", "保存快捷入口被拒：没有合法条目");
+                "{\"ok\":0,\"err\":\"有条目的链接不是 http(s)\"}");
     return;
   }
-  String j = "{\"ok\":1,\"raw\":\"";
+  String j = "{\"ok\":1,\"custom\":\"";
   j += jsonEsc(g_rt.cfgShortcuts);
   j += "\"}";
   server.send(200, "application/json", j);

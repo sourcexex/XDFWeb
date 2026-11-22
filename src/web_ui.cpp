@@ -101,6 +101,7 @@ white-space:pre-wrap;word-break:break-all;font:12px/1.6 ui-monospace,SFMono-Regu
 ul.feat{margin:10px 0 16px;padding-left:20px;color:var(--muted);font-size:13px}
 ul.feat li{margin:6px 0}
 .step{color:var(--muted);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;margin:0 0 10px}
+.sec{color:var(--muted);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;margin:0 0 8px 2px}
 .author{display:flex;align-items:center;gap:12px}
 .avatar{width:48px;height:48px;border-radius:50%;flex:none;display:block;object-fit:cover;
 border:1px solid var(--border);background:#fff}
@@ -185,7 +186,17 @@ const char PAGE_PORTAL[] = R"HTML(<!doctype html>
   <button class="pri" type="button" onclick="location.href='/settings'">去连接</button>
 </div>
 
-<div class="grid" id="sc"></div>
+<div id="scFixedWrap">
+  <p class="sec">常用</p>
+  <div class="grid" id="scFixed"></div>
+</div>
+
+<p class="note" id="scHint" style="display:none">还没有自己的快捷入口，可在「设置 → 快捷访问」里添加。</p>
+
+<div id="scCustomWrap" style="display:none">
+  <p class="sec">我的</p>
+  <div class="grid" id="scCustom"></div>
+</div>
 
 <div class="panel"><div class="hd">状态</div>
   <div class="bd kv" id="kv"><span class="k">读取中</span><span></span></div>
@@ -209,16 +220,24 @@ function go(e){
   location.href=v;
   return false;
 }
+function fillGrid(box, raw){
+  box.innerHTML='';
+  (raw||'').split('\n').forEach(function(line){
+    var p=line.split('\t');
+    if(p.length<2||!p[0])return;
+    var a=document.createElement('a');
+    a.href=p[1];a.textContent=p[0];
+    box.appendChild(a);
+  });
+  return box.children.length;
+}
 function loadSc(){
   fetch('/api/shortcuts',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
-    var box=$('sc');box.innerHTML='';
-    (j.raw||'').split('\n').forEach(function(line){
-      var p=line.split('\t');
-      if(p.length<2||!p[0])return;
-      var a=document.createElement('a');
-      a.href=p[1];a.textContent=p[0];
-      box.appendChild(a);
-    });
+    var nf=fillGrid($('scFixed'),j.fixed);
+    var nc=fillGrid($('scCustom'),j.custom);
+    $('scFixedWrap').style.display=nf?'':'none';
+    $('scCustomWrap').style.display=nc?'':'none';
+    $('scHint').style.display=(nf&&!nc)?'':'none';
   }).catch(function(){});
 }
 function tick(){
@@ -529,12 +548,15 @@ const char PAGE_SETTINGS[] = R"HTML(<!doctype html>
 </div></div>
 
 <div class="panel"><div class="hd">快捷访问</div><div class="bd">
+  <p class="sec" style="margin-top:0">内置（不可修改）</p>
+  <div id="scFixedList"></div>
+  <p class="sec" style="margin-top:18px">我的（可增删改）</p>
   <div id="sclist"></div>
   <div class="row" style="margin-top:8px">
     <button type="button" onclick="addSc()">添加</button>
     <button class="pri" type="button" onclick="saveSc()">保存</button>
   </div>
-  <p class="note" id="scmsg">名称 + 链接，最多 8 条，只接受 http(s)。</p>
+  <p class="note" id="scmsg">名称 + 链接，最多 8 条，只接受 http(s)；全部删掉就只显示内置入口。</p>
 </div></div>
 
 <div class="panel"><div class="hd">外观</div><div class="bd">
@@ -631,7 +653,7 @@ function parseSc(raw){
 }
 function renderSc(){
   var box=$('sclist');box.innerHTML='';
-  if(!scRows.length){box.innerHTML='<p class="note">还没有入口</p>';return;}
+  if(!scRows.length){box.innerHTML='<p class="note">（空，只会显示上面的内置入口）</p>';return;}
   scRows.forEach(function(r,i){
     var d=document.createElement('div');d.className='row';d.style.marginBottom='8px';
     var a=document.createElement('input');a.value=r.n;a.placeholder='名称';a.style.flex='0 0 32%';
@@ -644,9 +666,23 @@ function renderSc(){
     box.appendChild(d);
   });
 }
+function renderScFixed(raw){
+  var box=$('scFixedList');box.innerHTML='';
+  (raw||'').split('\n').forEach(function(l){
+    var p=l.split('\t');
+    if(p.length<2||!p[0])return;
+    var d=document.createElement('div');d.className='item';d.style.cursor='default';
+    var a=document.createElement('span');a.textContent=p[0];
+    var b=document.createElement('span');b.className='muted mono';b.textContent=p[1];
+    d.appendChild(a);d.appendChild(b);
+    box.appendChild(d);
+  });
+  if(!box.children.length){box.innerHTML='<p class="note">没有内置入口</p>';}
+}
 function loadSc(){
   fetch('/api/shortcuts',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
-    scRows=parseSc(j.raw);renderSc();
+    renderScFixed(j.fixed);
+    scRows=parseSc(j.custom);renderSc();
   }).catch(function(){});
 }
 function addSc(){
@@ -658,8 +694,8 @@ function saveSc(){
   var raw=scRows.filter(function(r){return r.n.trim()&&r.u.trim();})
     .map(function(r){return r.n.trim()+'\t'+r.u.trim();}).join('\n');
   post('/api/shortcuts',{sc:raw}).then(function(j){
-    if(j.ok){scRows=parseSc(j.raw);renderSc();$('scmsg').textContent='已保存';}
-    else{$('scmsg').textContent='保存失败：'+(j.err||'至少保留一个入口');}
+    if(j.ok){scRows=parseSc(j.custom);renderSc();$('scmsg').textContent='已保存';}
+    else{$('scmsg').textContent='保存失败：'+(j.err||'有条目格式不对');}
   });
 }
 function saveApPass(){
