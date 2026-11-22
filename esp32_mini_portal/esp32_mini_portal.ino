@@ -1,0 +1,1564 @@
+/*
+ * 极简 WiFi 门户 v2 —— 完全重写版
+ * =============================================================
+ * 环境：Arduino-ESP32 Core 3.x（用到 WiFi.AP.enableNAPT，2.x 无此 API）
+ *
+ * 参考文档（本轮重写依据，已联网核对）：
+ *  - ESP32 Captive Portal + AsyncWebServer 经典做法（foxblock/esp-captive-portal）：
+ *    用 DNSServer 把所有 DNS 答成 AP IP，触发各系统 CNA 弹窗；但对我们而言
+ *    Core 3.x 的 DNSServer.stop() 停不干净，所以下面改用自己的 WiFiUDP DNS 服务。
+ *  - 各系统连通性探测端点（generate_204 / hotspot-detect.html / ncsi.txt 等）：
+ *    一律 302 到门户首页，让系统始终判定「有门户」→ CNA 弹窗保持打开、不自动关闭。
+ *    （按用户要求：放行能上网，但门户弹窗不消失。代价：设备可能显示"无 Internet/需登录"。）
+ *  - WiFiManager / ESPAsync_WiFiManager：设置页「扫描附近 WiFi → 选一个 → 输密码配网」
+ *    的交互范式，本版用纯 HTML 表单（不依赖 JS）复刻。
+ *
+ * 【三种模式】PORTAL_MODE，网页 /config、串口 SET MODE 都能改，立即生效：
+ *   0 = 模式A · 开放外网：放行后所有域名都真实转发 DNS，配合 NAPT 任意上网。
+ *   1 = 模式B · 白名单  ：放行后只给「指定域名及其子域名」做真实解析，其余 NXDOMAIN。
+ *   2 = 模式C · 黑名单  ：放行后「不放行指定网站」——其余域名全转发，仅屏蔽列表内域名。
+ *   ★ 三种模式下，系统「联网检测」域名【始终本地应答成 192.168.4.1】，绝不转发到外网，
+ *     探测请求到达本板后一律 302 回门户，CNA 弹窗保持打开；又不把检测域名当「被放行网站」放出去。
+ *
+ * 【软限制，如实说明（不是 bug）】：ESP32 的 NAPT 只按 IP 转发，没有按域名的包过滤钩子。
+ *   白/黑名单本质是「只给/不给这些域名做真实 DNS 解析」。能挡住浏览器输网址访问，但挡不住
+ *   直连 IP、客户端自带 DoH、已缓存的解析结果、同 IP 上的其它服务。硬隔离请在上级网络做。
+ *
+ * 【Web 界面】（连上热点后浏览器打开 192.168.4.1）：
+ *   首页 /        ：显示「热点已连接」+ 三个按钮（跳转指定网页 / 设置 / 日志）
+ *   跳转网页 /go  ：解锁 + 302 跳到目标网址（这一步才真正开始放行）
+ *   设置   /config：改网址/模式/放行域/屏蔽域/热点名 + 扫描附近 WiFi 配网
+ *   日志   /logs  ：实时显示串口日志（meta refresh 自动刷新）
+ *
+ * 【稳定性已修复的历史坑（都保留）】：
+ *   1) Core 3.x 的 DNSServer.stop() 停不掉 53 端口劫持 → 全程单 WiFiUDP，绝不 stop。
+ *   2) 转发 socket 绑在 ANY 时双模下出向会走 AP 口无路由 → 绑到 STA 本地 IP。
+ *   3) AP_STA 单射频下 STA 盲扫全信道关联常被 AP 占用射频而漏掉目标 → NO_AP_FOUND（即使
+ *      扫描明明能看到它）。修法：connectUplink() 先定位上级信道、再 begin(ssid,pass,ch) 直连；
+ *      softAP 也钉到同一信道，保证两边同频。
+ *   4) STA 省电致连上后掉线 → setSleep(false) + setAutoReconnect(true)。
+ *   5) 转发包漏 memcpy 致畸形查询 → buildFwdPacket 先整包复制再改事务号。
+ *   6) 【核心根治】uplinkTick 每 30s 重调 WiFi.begin() → AP_STA 单射频下每次 STA 重连扫描
+ *      都会打断 AP 信标，已连手机被踢，表现为「热点又没了」。改为：STA 只发起一次连接，
+ *      之后完全交给 setAutoReconnect(true) 由驱动层自动重连；uplinkTick 只做「连上/掉线」
+ *      状态侦测来开关 NAPT，绝不主动重连。boot 也改为非阻塞，不 delay 卡 12s。
+ */
+
+#if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
+#error "本程序需要 Arduino-ESP32 Core 3.x（WiFi.AP.enableNAPT）。请在开发板管理器里升级到 3.x。"
+#endif
+
+#include <WiFi.h>
+#include <WebServer.h>        // ESP32 自带同步 WebServer，够用且简单
+#include <WiFiUdp.h>          // 官方文件名 WiFiUdp.h；写 WiFiUDP.h 在 Linux/Mac 找不到
+#include <Preferences.h>      // NVS：网页配置断电不丢
+#include <Esp.h>              // ESP.restart()
+#include <esp_wifi.h>         // esp_wifi_set_ampdu_* / set_bandwidth / set_ps：ESP32 中继降延迟旋钮
+#include <stdarg.h>           // logf 用的 va_list
+#include <string.h>
+
+// ★★★ 出厂默认值：没有网页配置时生效 ★★★
+const char* TARGET_URL = "https://example.com/";
+const int   PORTAL_MODE = 1;                 // 0=开放外网 1=白名单 2=黑名单
+const char* ALLOW_HOSTS = "";                // 模式B 放行域名（逗号分隔，留空=自动取网址域名）
+const char* BLOCK_HOSTS = "";                // 模式C 屏蔽域名（逗号分隔）
+const char* AP_SSID  = "Free-WiFi";          // 热点名（开放无密码，弹窗兼容性最好）
+const char* STA_SSID = "Your-SSID";          // 上级 2.4G WiFi 名（外网出口）
+const char* STA_PASS = "password";          // 上级 WiFi 密码
+
+// 系统「联网检测」域名：只用于连通性探测，不是内容网站。三种模式都本地应答。
+const char* PROBE_HOSTS[] = {
+  "clients3.google.com", "clients4.google.com", "connectivitycheck.gstatic.com",
+  "www.gstatic.com", "www.google.com", "play.googleapis.com",
+  "captive.apple.com", "www.apple.com", "www.airport.us", "www.appleiphonecell.com",
+  "www.msftconnecttest.com", "www.msftncsi.com", "ipv6.msftncsi.com", "dns.msftncsi.com",
+  "detectportal.firefox.com", "success.t-mobile.com", "connectivity-check.ubuntu.com",
+  "nmcheck.gnome.org"
+};
+
+const byte DNS_PORT = 53;
+IPAddress apIP(192, 168, 4, 1), netMask(255, 255, 255, 0);
+WebServer web(80);
+
+// 全生命周期唯一 DNS 服务：dnsIn 固定绑 192.168.4.1:53，绝不 stop/start。
+WiFiUDP   dnsIn, dnsOut;
+bool hasUplink = false, unlocked = false, proved = false;
+
+// 上级 DNS 候选（按优先级自动轮换）：下发 DNS → 网关 → 国内公共 DNS → 8.8.8.8
+#define DNS_UP_MAX 6
+IPAddress dnsUp[DNS_UP_MAX];
+int dnsUpCount = 0, dnsUpIdx = 0;
+uint8_t dnsFailStreak = 0;
+uint32_t lastSendErrLog = 0;
+
+// 并发在途查询表：不再「一次只留一个」，浏览器一次发 A/AAAA/多域名不会被丢
+#define DNS_PEND_MAX 8
+struct DnsPend {
+  bool active = false;
+  IPAddress who;
+  uint16_t port = 0, id = 0, proxy = 0;
+  uint32_t sent = 0;
+  String host;      // 该在途查询的域名（上级应答回来时回填缓存用）
+};
+DnsPend dnsPend[DNS_PEND_MAX];
+uint16_t dnsTxSeq = 1;
+
+// ---- DNS 应答缓存：后台服务（steam/epic/google 等）反复查同样域名，缓存命中本地秒回 ----
+// 目的：大幅减少转发到上级的查询量，避免 8 槽被打满 → 新查询被丢 → 客户端干等超时 → 「非常卡」。
+#define DNS_CACHE_MAX 48
+#define DNS_CACHE_TTL 120000UL   // 缓存 2 分钟（够覆盖后台风暴，又不至于 IP 变更失效）
+struct DnsCacheEntry {
+  String host;
+  uint32_t ip = 0;        // a.b.c.d 顺序组合的 4 字节整数（0 = 空）
+  uint32_t expire = 0;    // millis() 绝对时间
+};
+DnsCacheEntry dnsCache[DNS_CACHE_MAX];
+int dnsCacheCursor = 0;   // 环形覆盖指针
+
+// ---- 客户端播种（借鉴 XDFWeb）：新设备接入后先"全劫持"几秒，保证系统一定看到门户 ----
+// 各厂商探针域名猜不全，靠白名单会漏。做法是：新客户端前 N 条查询（或 M 秒内）
+// 一律答成门户 IP；等它第一次真的访问到网关，就结束播种、转入正常模式。
+// 前置声明（本块在 logf / isProbeHost 定义之前用到它们）
+void logf(const char* fmt, ...);
+bool isProbeHost(const String& host);
+#define SEED_CLIENT_MAX 6
+#define SEED_MAX_Q      8
+#define SEED_MS         20000UL
+struct SeedClient {
+  uint32_t ip = 0;
+  uint32_t firstMs = 0;
+  uint8_t  qcount = 0;
+  bool     used = false;
+  bool     seeded = false;   // 已真正访问过门户 → 停止播种
+};
+SeedClient seedClients[SEED_CLIENT_MAX];
+// 运行时学习到的额外探针域名（逗号分隔，如设备访问 /generate_204 时记下其 Host）
+String extraProbeHosts;
+bool seedWild = false;    // 串口/调试：强制全劫持
+
+SeedClient* seedFind(uint32_t ip) {
+  for (int i = 0; i < SEED_CLIENT_MAX; i++)
+    if (seedClients[i].used && seedClients[i].ip == ip) return &seedClients[i];
+  return nullptr;
+}
+SeedClient* seedEnsure(uint32_t ip) {
+  SeedClient* c = seedFind(ip);
+  if (c) return c;
+  for (int i = 0; i < SEED_CLIENT_MAX; i++)
+    if (!seedClients[i].used) {
+      seedClients[i] = SeedClient{ip, millis(), 0, true, false};
+      return &seedClients[i];
+    }
+  // 槽满：覆盖最早接入的
+  int oldest = 0;
+  for (int i = 1; i < SEED_CLIENT_MAX; i++)
+    if ((int32_t)(seedClients[i].firstMs - seedClients[oldest].firstMs) < 0) oldest = i;
+  seedClients[oldest] = SeedClient{ip, millis(), 0, true, false};
+  return &seedClients[oldest];
+}
+void seedResetAll() {
+  for (int i = 0; i < SEED_CLIENT_MAX; i++) seedClients[i].used = false;
+}
+// 客户端真的访问到网关（任意门户页）：结束播种
+void seedMarkVisited(const IPAddress& ip) {
+  SeedClient* c = seedFind((uint32_t)ip);
+  if (c) c->seeded = true;
+}
+// 判断域名是否额外探针（学习到的），逗号分隔匹配基础域/子域
+bool isExtraProbe(const String& host) {
+  if (!extraProbeHosts.length()) return false;
+  int start = 0;
+  while (start < (int)extraProbeHosts.length()) {
+    int comma = extraProbeHosts.indexOf(',', start);
+    String one = (comma < 0) ? extraProbeHosts.substring(start) : extraProbeHosts.substring(start, comma);
+    one.trim();
+    if (one.length() && (host == one || host.endsWith(String(".") + one))) return true;
+    if (comma < 0) break;
+    start = comma + 1;
+  }
+  return false;
+}
+// 学习探针域名：设备访问 /generate_204 等路径时的 Host 记下来，下次开机前都算探针
+// 播种判定（纯函数，可独立验证）：客户端是否处于「前 N 条查询强制劫持」窗口
+bool seedShouldHijack(bool seeded, uint8_t qcount, uint32_t firstMs, uint32_t nowMs, bool wild) {
+  if (wild) return true;                       // 调试：强制全劫持
+  if (seeded) return false;                    // 已访问过门户：结束播种
+  if (qcount >= SEED_MAX_Q) return false;      // 查询数超限
+  return (int32_t)(nowMs - firstMs) < (int32_t)SEED_MS;   // 20 秒窗口（回绕安全）
+}
+void learnProbeHost(const String& hostIn, const String& uri) {
+  if (uri.indexOf("generate_204") < 0 && uri.indexOf("gen_204") < 0 &&
+      uri.indexOf("connecttest") < 0 && uri.indexOf("ncsi") < 0 &&
+      uri.indexOf("success.txt") < 0 && uri.indexOf("hotspot-detect") < 0) return;
+  String h = hostIn; h.trim();
+  int colon = h.indexOf(':'); if (colon >= 0) h = h.substring(0, colon);
+  if (!h.length() || h.length() > 96) return;
+  if (isExtraProbe(h) || isProbeHost(h)) return;
+  if (extraProbeHosts.length()) extraProbeHosts += ",";
+  extraProbeHosts += h;
+  logf("[CP] 学到探针域名：%s\n", h.c_str());
+}
+
+// 查缓存：命中且未过期返回 true，ip 为 a.b.c.d 顺序的整数
+bool dnsCacheGet(const String& host, uint32_t* ip) {
+  uint32_t now = millis();
+  for (int i = 0; i < DNS_CACHE_MAX; i++) {
+    if (dnsCache[i].ip && dnsCache[i].host == host) {
+      if ((int32_t)(dnsCache[i].expire - now) > 0) { *ip = dnsCache[i].ip; return true; }
+      dnsCache[i].ip = 0;   // 过期，回收
+      return false;
+    }
+  }
+  return false;
+}
+// 写缓存：同名更新，否则环形覆盖最旧
+void dnsCachePut(const String& host, uint32_t ip) {
+  if (!host.length() || !ip) return;
+  for (int i = 0; i < DNS_CACHE_MAX; i++)
+    if (dnsCache[i].ip && dnsCache[i].host == host) {
+      dnsCache[i].ip = ip; dnsCache[i].expire = millis() + DNS_CACHE_TTL; return;
+    }
+  dnsCache[dnsCacheCursor].host = host;
+  dnsCache[dnsCacheCursor].ip = ip;
+  dnsCache[dnsCacheCursor].expire = millis() + DNS_CACHE_TTL;
+  dnsCacheCursor = (dnsCacheCursor + 1) % DNS_CACHE_MAX;
+}
+
+// 运行时生效配置（网页/串口可改）与 NVS 存储
+Preferences prefs;
+String effUrl, effAp, effSta, effPass, effAllow, effBlock;
+int   effMode = 0;
+bool usingSaved = false;
+String serialLine;
+
+// 上级 WiFi 最近一次断连原因
+uint8_t lastDisconnectReason = 0;
+char    lastDisconnectName[40] = "无";
+uint32_t lastDisconnectMs = 0;     // 最近一次断开的时间戳（配网时用于「确定失败」提前结束）
+
+// 配网尝试状态：密码错 / 连不上都【不落盘】，只有真正连上才算配好
+String  attemptSsid, attemptPass;
+uint32_t attemptStart = 0;
+bool    attemptActive = false;
+int     attemptSeenCh = 0;    // 本次配网尝试定位到的上级信道（重试时直连，避免再全信道扫描）
+uint8_t attemptRetries = 0;   // AUTH_EXPIRE 属瞬时失败，结果页自动重试次数
+const uint8_t ATTEMPT_RETRY_MAX = 3;
+
+// 连续认证失败计数：执意保存错误密码后，autoReconnect 会后台重试；
+// 若连续 N 次都是确定的认证失败，则停掉自动重连以保住热点（AP 不被反复打断）。
+uint8_t consecAuthFail = 0;
+const uint8_t AUTH_FAIL_LIMIT = 6;
+
+// 最近 WiFi 扫描结果（设置页配网用，纯 HTML 表单无需 JS）
+struct ScannedAP { String ssid; int32_t rssi; uint8_t ch; uint8_t enc; uint8_t bssid[6]; };
+#define SCAN_MAX 32
+ScannedAP scanList[SCAN_MAX];
+int scanCount = 0;
+uint32_t lastScanMs = 0;
+
+uint32_t lastWifiCheck = 0;
+int clientCount = 0;   // AP 当前接入客户端数（事件驱动维护，首页展示）
+int lastUpCh = 0;      // 最近一次 STA 成功连上的上级信道（重连时直连，避免再扫描打断射频）
+uint32_t uplinkRetryAt = 0;  // 连续认证失败保护期结束时间：到点自动恢复重试，绝不永久停连
+uint8_t upBssid[6] = {0};    // 扫描到的目标 AP 的 MAC（同 SSID 多个 AP/中继时锁定最强的那个，防止连错弱 BSS）
+
+// ---------- 日志环形缓冲（网页 /logs 实时显示）----------
+// 所有 logf 同时打串口 + 追加到 logBuf；超过上限就丢弃最旧部分。
+String logBuf;
+bool verboseLog = false;   // DNS 逐条日志开关：默认关，避免后台服务 DNS 洪水刷屏拖慢 loop→网络栈；串口 LOG=1 打开
+// DNS 独立任务钉 core 0、WebServer 在 core 1，两边都会调 logf / 读 logBuf。
+// String 非线程安全，必须加临界区，否则双核同时拼接/读取会崩堆（重启）。
+portMUX_TYPE logMux = portMUX_INITIALIZER_UNLOCKED;
+void logf(const char* fmt, ...) {
+  char tmp[300];
+  va_list ap; va_start(ap, fmt);
+  vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  va_end(ap);
+  Serial.print(tmp);   // Serial 内部自有锁，放临界区外，避免关中断时做慢 IO
+  portENTER_CRITICAL(&logMux);
+  logBuf += tmp;
+  if (logBuf.length() > 4000) logBuf = logBuf.substring(logBuf.length() - 3000);
+  portEXIT_CRITICAL(&logMux);
+}
+// 网页日志页读取：在临界区内拷一份，避免与 DNS 任务写 String 并发
+String logBufSnapshot() {
+  String copy;
+  portENTER_CRITICAL(&logMux);
+  copy = logBuf;
+  portEXIT_CRITICAL(&logMux);
+  return copy;
+}
+
+// ---------- 配置校验：防 CRLF 注入 Location 头、防写坏字符串 ----------
+bool safeField(const String& s, int maxLen) {
+  if ((int)s.length() > maxLen) return false;
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    unsigned char uc = (unsigned char)c;
+    if (c == '"' || c == '\\' || uc < 32) return false;
+  }
+  return true;
+}
+bool validUrl(const String& u) {
+  if (!(u.startsWith("http://") || u.startsWith("https://"))) return false;
+  return safeField(u, 200) && u.length() >= 10;
+}
+
+const char* wifiStatusText(int s) {
+  switch (s) {
+    case 0: return "空闲";
+    case 1: return "找不到该 SSID（5G/名称错/太远）";
+    case 2: return "扫描完成";
+    case 3: return "已连接";
+    case 4: return "认证失败（密码错/加密方式不支持）";
+    case 5: return "连接丢失";
+    case 6: return "已断开";
+    default: return "未知";
+  }
+}
+const char* wifiReasonHint(const char* name) {
+  if (!name || !*name) return "无明确原因，优先怀疑信号太弱或供电不足";
+  if (strstr(name, "NO_AP_FOUND"))
+    return "找不到该 AP：多半是 5G/双频合一、SSID 写错、路由器没开或离太远（ESP32 只支持 2.4G）";
+  if (strstr(name, "AUTH_FAIL") || strstr(name, "4WAY_HANDSHAKE") ||
+      strstr(name, "HANDSHAKE_TIMEOUT") || strstr(name, "MIC_FAILURE"))
+    return "密码错；或上级是 WPA3-only / 双频合一( band steering ) / MAC 过滤 / 信号太弱。"
+           "请试：改路由器为 WPA2-PSK(AES)、关双频合一、把 2.4G 单独起个名字";
+  if (strstr(name, "AUTH_EXPIRE") || strstr(name, "ASSOC_EXPIRE"))
+    return "认证超时：信号太弱、密码错，或路由器主动踢设备";
+  if (strstr(name, "BEACON_TIMEOUT"))
+    return "信标丢失：信号太弱、上级路由器重启，或 AP/STA 信道冲突";
+  if (strstr(name, "ASSOC_FAIL") || strstr(name, "NOT_ASSOCED"))
+    return "关联失败：路由器接入数满、开了 MAC 过滤，或信号太弱";
+  if (strstr(name, "AP_INITIATED") || strstr(name, "ASSOC_LEAVE"))
+    return "路由器主动断开：检查黑名单 / 接入数上限 / 弱信号踢除";
+  if (strstr(name, "CONNECTION_FAIL"))
+    return "连接失败：信号弱或上级路由器拒绝";
+  return "少见原因，先看信号强度与供电";
+}
+
+// 前向声明：事件回调里会用到，定义在后文（Arduino 自动原型可省，显式声明便于阅读与桩检查）
+void initUpstreamDns();
+void bindUpstream();
+void connectUplink(const String& ssid, const String& pass, int knownCh, const uint8_t* bssid = nullptr); // 前向声明（默认参数只写这里）
+void uplinkLog(const char* tag);
+void handleWifiResult();                 // 配网结果页：连上才算配好，密码错直接报错不落盘
+void handleWifiForce();                  // 配网失败仍要保存此配置（后台持续重试）
+const char* provFailHint(uint8_t r);     // 配网失败原因中文提示
+String urlEncode(const String& s);       // 拼 href 查询参数用
+
+// WiFi 事件回调：诊断 + 状态同步（事件驱动，参考 MycilaESPConnect 的状态机思路，比轮询更稳）
+void onStaDisconnected(arduino_event_id_t ev, arduino_event_info_t info) {
+  if (ev != ARDUINO_EVENT_WIFI_STA_DISCONNECTED) return;
+  uint8_t r = info.wifi_sta_disconnected.reason;
+  lastDisconnectReason = r;
+  lastDisconnectMs = millis();
+  const char* nm = WiFi.disconnectReasonName((wifi_err_reason_t)r);
+  strncpy(lastDisconnectName, (nm && *nm) ? nm : "UNKNOWN", sizeof(lastDisconnectName) - 1);
+  lastDisconnectName[sizeof(lastDisconnectName) - 1] = 0;
+  hasUplink = false;   // 同步门户首页「上行」状态
+  logf("[CP] STA 断开原因：%u - %s | %s\n", r, lastDisconnectName, wifiReasonHint(lastDisconnectName));
+  // 连续认证失败保护：出现确定的认证/连接失败，累计计数；达到上限就停掉自动重连，
+  // 避免「执意保存错误密码」后驱动层每轮重连反复打断 AP 信标（否则又变「热点又没了」）。
+  // 用户可到设置页点「重新连接」手动再试；配置本身已落盘、不会丢。
+  bool authFail = (r==202 || r==15 || r==204 || r==2 || r==23 || r==201);
+  if (authFail) {
+    consecAuthFail++;
+    if (consecAuthFail >= AUTH_FAIL_LIMIT) {
+      WiFi.setAutoReconnect(false);
+      uplinkRetryAt = millis() + 180000UL;   // 暂停 3 分钟保护热点，到点由 uplinkTick 自动重试一次（绝不永久停连）
+      logf("[CP] 连续 %u 次连接失败，暂停自动重连 3 分钟以保护热点；到点会自动重试一次，"
+           "也可到设置页点「重新连接」立即重试\n", (unsigned)consecAuthFail);
+    }
+  } else {
+    consecAuthFail = 0;
+  }
+}
+
+// STA 拿到 IP：事件驱动开 NAPT（取代在 uplinkTick 轮询开 NAPT，反应更快、不会漏）
+void onStaGotIp(arduino_event_id_t ev, arduino_event_info_t info) {
+  if (ev != ARDUINO_EVENT_WIFI_STA_GOT_IP) return;
+  hasUplink = true;
+  bool naptOk = WiFi.AP.enableNAPT(true);
+  initUpstreamDns();
+  bindUpstream();
+  lastUpCh = WiFi.channel();   // 记下成功信道，重连时直连、不再全信道扫描打断射频
+  consecAuthFail = 0;   // 连上了，清零「连续认证失败」计数
+  uplinkRetryAt = 0;    // 连上了，取消退避重试
+  logf("[CP] STA 已获 IP %s | NAPT %s | 上级 DNS 候选 %d 个\n",
+       WiFi.localIP().toString().c_str(), naptOk ? "已开" : "开启失败!", dnsUpCount);
+  uplinkLog("上级 WiFi 恢复连接");
+}
+
+// AP 重启（信道自动跟随 STA 变化时驱动会重启 AP）：必须重新挂 NAPT，否则放行后上不了网。
+// 这是 martin-ger/esp32_nat_router 里 "Re-enable NAPT on every AP start" 的 Arduino 对应实现。
+void onApStart(arduino_event_id_t ev, arduino_event_info_t info) {
+  if (ev != ARDUINO_EVENT_WIFI_AP_START) return;
+  logf("[CP] 热点已(重新)启动，重新启用 NAPT\n");
+  if (hasUplink) WiFi.AP.enableNAPT(true);
+}
+
+// AP 客户端上下线：首页显示「已连接 N 台设备」，也证明 AP 还活着（没掉）
+void onApStaConnected(arduino_event_id_t ev, arduino_event_info_t info) {
+  if (ev != ARDUINO_EVENT_WIFI_AP_STACONNECTED) return;
+  clientCount++;
+  logf("[CP] 客户端接入热点（当前 %d 台）\n", clientCount);
+}
+void onApStaDisconnected(arduino_event_id_t ev, arduino_event_info_t info) {
+  if (ev != ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) return;
+  if (clientCount > 0) clientCount--;
+  logf("[CP] 客户端离开热点（当前 %d 台）\n", clientCount);
+  // 全部客户端离线：清空播种状态，下次连入（含系统重新探测）会重新弹门户口
+  if (clientCount <= 0) seedResetAll();
+}
+
+String htmlEscape(const String& s) {
+  String o;
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    if (c == '&') o += F("&amp;");
+    else if (c == '<') o += F("&lt;");
+    else if (c == '>') o += F("&gt;");
+    else if (c == '"') o += F("&quot;");
+    else o += c;
+  }
+  return o;
+}
+
+// ---------- 域名工具（纯函数，可脱离 Arduino 单独验证）----------
+String lowerAscii(String s) {
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    if (c >= 'A' && c <= 'Z') s.setCharAt(i, c + 32);
+  }
+  return s;
+}
+String toHost(const String& in) {
+  String s = in; s.trim();
+  int p = s.indexOf("://");
+  int a = (p >= 0) ? p + 3 : 0;
+  int e = s.indexOf('/', a);
+  if (e < 0) e = s.length();
+  int q = s.indexOf('?', a); if (q >= 0 && q < e) e = q;
+  int h = s.indexOf('#', a); if (h >= 0 && h < e) e = h;
+  String host = s.substring(a, e);
+  int colon = host.indexOf(':');
+  if (colon >= 0) host = host.substring(0, colon);
+  while (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+  return lowerAscii(host);
+}
+bool isProbeHost(const String& host) {
+  for (const char* p : PROBE_HOSTS)
+    if (host == p || host.endsWith(String(".") + p)) return true;
+  return false;
+}
+// host 是否命中列表（基础域或任意层子域）。base 为空则自动用 effUrl 的 host。
+bool hostInList(const String& hostIn, const String& baseList, const String& fallback) {
+  String host = lowerAscii(hostIn);
+  String bases = baseList.length() ? baseList : fallback;
+  unsigned start = 0;
+  while (start < bases.length()) {
+    int comma = bases.indexOf(',', start);
+    String one = (comma < 0) ? bases.substring(start) : bases.substring(start, comma);
+    String b = toHost(one);
+    if (b.length() && (host == b || host.endsWith(String(".") + b))) return true;
+    if (comma < 0) break;
+    start = comma + 1;
+  }
+  return false;
+}
+// 模式B 白名单命中（留空自动用网址域名）
+bool hostAllowed(const String& host) { return hostInList(host, effAllow, effUrl); }
+// 模式C 黑名单命中
+bool hostBlocked(const String& host) { return hostInList(host, effBlock, ""); }
+
+// ---------- DNS 处置判定（纯函数）----------
+enum { DNS_FORWARD = 0, DNS_LOCAL = 1, DNS_DENY = 2 };
+// DNS_LOCAL=本地应答(A=192.168.4.1)  DNS_DENY=NXDOMAIN  DNS_FORWARD=真实转发上级
+uint8_t dnsAction(const String& hostIn, bool isUnlocked, int mode) {
+  if (!isUnlocked) return DNS_LOCAL;            // 未放行：全量劫持到门户
+  String h = lowerAscii(hostIn);
+  if (isProbeHost(h)) return DNS_LOCAL;         // 三种模式都把探测域名本地应答
+  if (mode == 1 && !hostAllowed(h)) return DNS_DENY;   // 白名单外拒绝
+  if (mode == 2 && hostBlocked(h))      return DNS_DENY;   // 黑名单内拒绝
+  return DNS_FORWARD;
+}
+
+// 解析查询第一个 question 的域名；返回 question 段结束偏移，失败 -1
+int dnsQuestion(const uint8_t* p, int n, String& out) {
+  if (n < 17) return -1;
+  int i = 12; out = "";
+  while (i < n) {
+    int l = p[i];
+    if ((l & 0xC0) || l > 63) return -1;
+    if (l == 0) break;
+    if (i + 1 + l > n) return -1;
+    if (out.length()) out += ".";
+    for (int k = 0; k < l; k++) {
+      char c = (char)p[i + 1 + k];
+      if (c >= 'A' && c <= 'Z') c += 32;
+      out += c;
+    }
+    i += 1 + l;
+  }
+  if (i + 4 >= n || !out.length()) return -1;
+  return i + 5;
+}
+int buildNxDomain(const uint8_t* q, int qend, uint8_t* out, int outCap) {
+  if (qend < 12 || qend > outCap) return 0;
+  memcpy(out, q, qend);
+  out[2] |= 0x80; out[3] = (out[3] & 0xF0) | 0x03;
+  out[6] = out[7] = out[8] = out[9] = out[10] = out[11] = 0;
+  return qend;
+}
+uint16_t dnsQType(const uint8_t* q, int qend) {
+  return qend >= 16 ? (uint16_t)((q[qend - 4] << 8) | q[qend - 3]) : 0;
+}
+// 本地应答：A/ANY -> 一条 A 指向 192.168.4.1；其它（尤其 AAAA）-> 空 NOERROR
+int buildLocalReply(const uint8_t* q, int qend, uint16_t qtype,
+                    const IPAddress& localIP, uint8_t* out, int outCap) {
+  bool withA = (qtype == 1 || qtype == 255);
+  if (qend < 12 || qend + (withA ? 16 : 0) > outCap) return 0;
+  memcpy(out, q, qend);
+  out[2] |= 0x80; out[3] = 0x80;
+  out[6] = out[7] = out[8] = out[9] = out[10] = out[11] = 0;
+  if (!withA) return qend;
+  int k = qend;
+  out[k++] = 0xC0; out[k++] = 0x0C;
+  out[k++] = 0x00; out[k++] = 0x01;
+  out[k++] = 0x00; out[k++] = 0x01;
+  out[k++] = 0x00; out[k++] = 0x00; out[k++] = 0x00; out[k++] = 0x1E;
+  out[k++] = 0x00; out[k++] = 0x04;
+  out[k++] = localIP[0]; out[k++] = localIP[1]; out[k++] = localIP[2]; out[k++] = localIP[3];
+  out[7] = 1;
+  return k;
+}
+
+// ---------- NVS 读写 ----------
+void loadConfig() {
+  prefs.begin("portal", false);
+  usingSaved = prefs.getBool("cfg", false);
+  if (usingSaved) {
+    effUrl   = prefs.getString("url",   String(TARGET_URL));
+    effAp    = prefs.getString("ap",    String(AP_SSID));
+    effSta   = prefs.getString("sta",   String(STA_SSID));
+    effPass  = prefs.getString("pass",  String(STA_PASS));
+    effAllow = prefs.getString("allow", String(ALLOW_HOSTS));
+    effBlock = prefs.getString("block", String(BLOCK_HOSTS));
+    effMode  = prefs.getInt("mode",     PORTAL_MODE);
+  } else {
+    effUrl = TARGET_URL; effAp = AP_SSID; effSta = STA_SSID; effPass = STA_PASS;
+    effAllow = ALLOW_HOSTS; effBlock = BLOCK_HOSTS; effMode = PORTAL_MODE;
+  }
+  prefs.end();
+  if (!effAp.length()) effAp = AP_SSID;
+  if (effMode < 0 || effMode > 2) effMode = 0;
+}
+void saveConfig(const String& u, const String& ap, const String& sta,
+                const String& p, int mode, const String& allow, const String& block) {
+  prefs.begin("portal", false);
+  prefs.putBool("cfg", true);
+  prefs.putString("url",   u);
+  prefs.putString("ap",    ap);
+  prefs.putString("sta",   sta);
+  prefs.putString("pass",  p);
+  prefs.putString("allow", allow);
+  prefs.putString("block", block);
+  prefs.putInt("mode",     mode);
+  prefs.end();
+  effUrl = u; effAp = ap; effSta = sta; effPass = p;
+  effAllow = allow; effBlock = block; effMode = mode; usingSaved = true;
+}
+void clearConfig() {
+  prefs.begin("portal", false);
+  prefs.clear();
+  prefs.end();
+  usingSaved = false;
+  effUrl = TARGET_URL; effAp = AP_SSID; effSta = STA_SSID; effPass = STA_PASS;
+  effAllow = ALLOW_HOSTS; effBlock = BLOCK_HOSTS; effMode = PORTAL_MODE;
+}
+
+// ===================== Web 界面 =====================
+// 前向声明：下列函数在本文件后部定义，但被前面的 handler / 串口命令调用，
+// 先声明以免编译报「未声明」。
+const char* encShort(uint8_t e);
+void forceUplinkRetry();
+void uplinkLog(const char* tag);
+
+// 共享样式（深色、移动端优先、无外部资源；CNA 迷你浏览器常禁 JS，所以纯 HTML 也能用）
+const char CSS[] = R"rawliteral(
+<style>body{margin:0;padding:18px;background:#0f172a;color:#e2e8f0;
+font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.w{max-width:480px;margin:0 auto}.card{background:rgba(255,255,255,.06);
+border-radius:16px;padding:22px;margin-bottom:16px}
+h1{font-size:22px;margin:0 0 6px}h2{font-size:16px;margin:18px 0 8px;color:#94a3b8}
+.st{display:inline-block;padding:4px 10px;border-radius:999px;font-size:13px;font-weight:700}
+.ok{background:#064e3b;color:#6ee7b7}.no{background:#7f1d1d;color:#fca5a5}
+.btns{display:flex;flex-direction:column;gap:12px;margin-top:18px}
+a.btn,button.btn{display:block;text-align:center;padding:15px;border-radius:12px;
+background:#38bdf8;color:#06263a;font-weight:700;font-size:17px;text-decoration:none;
+border:0;width:100%;box-sizing:border-box;cursor:pointer}
+a.btn.sec,button.btn.sec{background:#1e293b;color:#cbd5e1}
+a.btn.warn,button.btn.warn{background:#7f1d1d;color:#fecaca}
+label{display:block;margin:12px 0 5px;font-size:13px;color:#94a3b8}
+input,select{width:100%;box-sizing:border-box;padding:11px;border-radius:8px;
+border:1px solid #334155;background:#1e293b;color:#fff;font-size:15px}
+.m{padding:10px;border-radius:8px;background:#134e4a;color:#99f6e4;font-size:13px;margin-bottom:12px}
+.s{margin-top:14px;padding:10px;border-radius:8px;background:#1e293b;font-size:12px;color:#94a3b8;line-height:1.7}
+pre{white-space:pre-wrap;word-break:break-all;background:#020617;color:#86efac;
+padding:12px;border-radius:10px;font-size:12px;max-height:60vh;overflow:auto}
+.wifi{display:flex;align-items:center;justify-content:space-between;gap:10px;
+padding:11px;border-radius:10px;background:#1e293b;margin-bottom:8px}
+.wifi a{flex:1;color:#e2e8f0;text-decoration:none;font-size:15px}
+.wifi .sig{color:#94a3b8;font-size:13px;white-space:nowrap}
+</style>)rawliteral";
+
+String pageWrap(const String& title, const String& body) {
+  String s = F("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
+  s += F("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+  s += F("<title>"); s += title; s += F("</title>");
+  s += CSS; s += F("</head><body><div class=\"w\">");
+  s += body;
+  s += F("</div></body></html>");
+  return s;
+}
+String modeName(int m) {
+  if (m == 1) return F("模式B · 白名单（只放行指定域名）");
+  if (m == 2) return F("模式C · 黑名单（不放行指定域名）");
+  return F("模式A · 开放全部外网");
+}
+
+// 首页：热点已连接 + 三个按钮
+void handleRoot() {
+  // 客户端真的打开了门户 → 结束播种（转入正常转发），并顺手学习它的探测域名 Host
+  seedMarkVisited(web.client().remoteIP());
+  String b;
+  b += F("<div class=\"card\"><h1>热点已连接</h1>");
+  b += F("<p style=\"color:#94a3b8;margin:4px 0 0\">欢迎使用本设备提供的 WiFi 网络。</p>");
+  b += F("<p>上行网络：<span class=\"st ");
+  b += hasUplink ? F("ok\">已连接") : F("no\">未连接");
+  b += F("</span> &nbsp; 当前模式：<b>"); b += modeName(effMode); b += F("</b></p>");
+  b += F("<p>已连接设备：<b>"); b += String(WiFi.softAPgetStationNum()); b += F("</b> 台</p>");
+  b += F("<div class=\"btns\">");
+  b += F("<a class=\"btn\" href=\"/go\">跳转指定网页</a>");
+  b += F("<a class=\"btn sec\" href=\"/config\">设置</a>");
+  b += F("<a class=\"btn sec\" href=\"/logs\">日志</a>");
+  b += F("</div></div>");
+  if (!hasUplink) {
+    b += F("<div class=\"card\"><p style=\"margin:0;color:#fca5a5;font-size:14px\">"
+           "当前未配置上级 WiFi，点击「设置」→「扫描附近 WiFi」配网后，"
+           "「跳转指定网页」才能正常打开网站。</p></div>");
+  }
+  b += F("<div class=\"s\">设备热点名：<b>"); b += htmlEscape(effAp); b += F("</b><br>");
+  b += F("目标网址："); b += htmlEscape(effUrl);
+  b += F("<br>配网/改设置不用重烧，浏览器打开 http://192.168.4.1/config 即可。</div>");
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "text/html; charset=utf-8", pageWrap("热点已连接", b));
+}
+
+// 放行 + 302 跳转到目标网址（这一步才真正开始放行）
+void handleGo() {
+  if (!hasUplink) {
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "text/html; charset=utf-8", pageWrap("未配置上级 WiFi",
+      "<div class=\"card\"><h1>还不能上网</h1><p>尚未配置上级 WiFi，请在"
+      "<a href=\"/config\">设置</a>里「扫描附近 WiFi」并输入密码配网。</p>"
+      "<div class=\"btns\"><a class=\"btn sec\" href=\"/config\">去设置</a>"
+      "<a class=\"btn sec\" href=\"/\">返回首页</a></div></div>"));
+    return;
+  }
+  if (!unlocked) {
+    unlocked = true;
+    for (int i = 0; i < DNS_PEND_MAX; i++) dnsPend[i].active = false;
+    dnsFailStreak = 0;
+    logf("[CP] >>> 已放行 | 模式=%s | 白名单=%s | 黑名单=%s | 上级DNS=%s\n",
+         effMode == 1 ? "B" : (effMode == 2 ? "C" : "A"),
+         effMode == 1 ? (effAllow.length() ? effAllow.c_str() : "(自动=网址域名)") : "-",
+         effMode == 2 ? (effBlock.length() ? effBlock.c_str() : "(空)") : "-",
+         dnsUpCount ? dnsUp[dnsUpIdx].toString().c_str() : "(无)");
+    logf("[CP] 已放行上网；系统探测仍 302 到门户，CNA 弹窗保持不自动关\n");
+  }
+  logf("[CP] GO 302 -> %s\n", effUrl.c_str());
+  web.sendHeader("Location", effUrl.c_str(), true);
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(302, "text/plain", "");
+}
+
+// 各系统连通性探测（captive portal 弹窗的关键）：
+//  永远把探测【重定向到门户首页 /】，不返回系统的"标准答案"。
+//  系统收不到期望答案 → 始终判定「有门户、尚未认证完成」→ CNA 弹窗保持打开，不会自动关闭。
+//  注意：这只影响"系统联网探测"，不影响普通网站放行——放行后正常上网照常走 NAPT。
+//  代价（用户已确认接受）：设备状态栏可能显示"无 Internet/需登录"，手机可能询问是否切蜂窝数据。
+//  （绝不返回 204/Success/文本标准答案，否则系统判定"已联网"就会自动关掉门户弹窗。）
+void probeResponse() {
+  // 探测请求打到本板 = 客户端正在做联网检测：标记已见门户（结束播种），并学习这个探针域名
+  seedMarkVisited(web.client().remoteIP());
+  learnProbeHost(web.hostHeader(), web.uri());
+  web.sendHeader("Location", "/", true);
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(302, "text/plain", "");
+}
+
+// 设置页：改网址/模式/放行域/屏蔽域/热点名 + 扫描附近 WiFi 配网
+void handleConfig(const String& msg) {
+  String b;
+  if (msg.length()) { b += F("<div class=\"m\">"); b += htmlEscape(msg); b += F("</div>"); }
+  b += F("<div class=\"card\"><h1>设置</h1>");
+  b += F("<div class=\"s\" style=\"margin-top:0\">当前生效：<b>"); b += htmlEscape(effUrl);
+  b += F("</b><br>模式："); b += modeName(effMode);
+  b += F("<br>配置来源："); b += usingSaved ? F("网页/串口保存（优先）") : F("固件出厂默认");
+  b += F("<br>上级 WiFi："); b += htmlEscape(effSta.length() ? effSta : String(F("（未填）")));
+  b += F("<br>上行状态："); b += hasUplink ? F("<b>已连接</b>") : F("<b>未连接</b>");
+  b += F("</div>");
+
+  b += F("<form method=\"post\" action=\"/save\">");
+  b += F("<label>连上后要跳转的网站（http:// 或 https:// 开头）</label><input name=\"url\" value=\"");
+  b += htmlEscape(effUrl); b += F("\">");
+  b += F("<label>放行模式（保存立即生效）</label><select name=\"mode\">");
+  b += F("<option value=\"0\""); if (effMode == 0) b += F(" selected"); b += F(">模式A：开放全部外网</option>");
+  b += F("<option value=\"1\""); if (effMode == 1) b += F(" selected"); b += F(">模式B：只放行指定域名及子域名</option>");
+  b += F("<option value=\"2\""); if (effMode == 2) b += F(" selected"); b += F(">模式C：不放行指定域名（屏蔽名单）</option>");
+  b += F("</select>");
+  b += F("<label>放行域名（仅模式B；多个英文逗号隔开；留空＝自动用跳转网址的域名）</label>");
+  b += F("<input name=\"allow\" placeholder=\"例如 a.com,cdn.b.com\" value=\""); b += htmlEscape(effAllow); b += F("\">");
+  b += F("<label>屏蔽域名（仅模式C；多个英文逗号隔开；这些网站打不开）</label>");
+  b += F("<input name=\"block\" placeholder=\"例如 youtube.com,facebook.com\" value=\""); b += htmlEscape(effBlock); b += F("\">");
+  b += F("<label>热点名（改了要重启板子）</label><input name=\"ap\" value=\""); b += htmlEscape(effAp); b += F("\">");
+  b += F("<button class=\"btn\" type=\"submit\">保存</button></form>");
+
+  // WiFi 配网区：扫描附近网络并列出，点一个填密码
+  b += F("<h2>上级 WiFi 配网（2.4G）</h2>");
+  b += F("<p style=\"color:#94a3b8;font-size:13px;margin:0 0 8px\">");
+  b += htmlEscape(effSta.length() ? ("当前上级：" + effSta) : "尚未配置上级 WiFi");
+  b += F("</p>");
+  if (scanCount > 0) {
+    for (int i = 0; i < scanCount; i++) {
+      String ssid = scanList[i].ssid;
+      if (!ssid.length()) ssid = F("(隐藏网络)");
+      b += F("<div class=\"wifi\"><a href=\"/wifiset?ssid=");
+      b += htmlEscape(ssid); b += F("\">"); b += htmlEscape(ssid); b += F("</a><span class=\"sig\">");
+      b += String((int)scanList[i].rssi); b += F("dBm · Ch"); b += String(scanList[i].ch);
+      b += F(" · "); b += encShort(scanList[i].enc); b += F("</span></div>");
+    }
+    b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/wifiscan\">重新扫描</a></div>");
+  } else {
+    b += F("<div class=\"btns\"><a class=\"btn\" href=\"/wifiscan\">扫描附近 WiFi</a></div>");
+  }
+
+  // 手动输入 SSID（扫不到、隐藏网络、双频合一只显示主名等都可用）
+  b += F("<form method=\"get\" action=\"/wifiset\">");
+  b += F("<label>或手动输入 WiFi 名称（扫不到 / 隐藏网络 / 双频合一主名都可用）</label>");
+  b += F("<input name=\"ssid\" maxlength=\"32\" placeholder=\"例如 MyWiFi_2G\">");
+  b += F("<button class=\"btn sec\" type=\"submit\">下一步：输入密码</button></form>");
+
+  b += F("<h2>其它</h2><div class=\"btns\">");
+  b += F("<form method=\"post\" action=\"/reboot\"><button class=\"btn sec\" type=\"submit\">重启板子（改了热点名才需要）</button></form>");
+  if (unlocked)
+    b += F("<form method=\"post\" action=\"/lock\"><button class=\"btn sec\" type=\"submit\">锁回门户（停止放行）</button></form>");
+  b += F("<form method=\"post\" action=\"/reset\"><button class=\"btn warn\" type=\"submit\">恢复出厂默认</button></form>");
+  b += F("</div>");
+
+  b += F("<div class=\"s\">网址/模式/放行域/屏蔽域保存后<b>立即生效</b>，断电不丢。<br>");
+  b += F("模式B/C 是 <b>DNS 层软限制</b>：挡住输网址访问，挡不住直连 IP 或客户端自带 DoH。<br>");
+  b += F("上级 WiFi 密码以明文存在板子 NVS 里，本设备仅供本地演示用途。</div>");
+  b += F("</div>");
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "text/html; charset=utf-8", pageWrap("设置", b));
+}
+
+// 加密方式简写
+const char* encShort(uint8_t e) {
+  switch (e) {
+    case WIFI_AUTH_OPEN:           return "开放";
+    case WIFI_AUTH_WEP:            return "WEP";
+    case WIFI_AUTH_WPA_PSK:        return "WPA";
+    case WIFI_AUTH_WPA2_PSK:       return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK:   return "WPA/WPA2";
+    case WIFI_AUTH_WPA2_ENTERPRISE:return "WPA2-EAP";
+    case WIFI_AUTH_WPA3_PSK:       return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK:  return "WPA2/3";
+    default:                       return "?";
+  }
+}
+
+// 触发一次 WiFi 扫描并缓存结果，然后回设置页
+void handleWifiScan() {
+  scanCount = 0; lastScanMs = millis();
+  logf("[CFG] 扫描附近 2.4G WiFi（约 2~4 秒）...\n");
+  int16_t n = WiFi.scanNetworks(false, true);   // 同步、显示隐藏网络
+  if (n < 0) { logf("[CFG] 扫描失败 code=%d\n", n); }
+  else {
+    for (int16_t i = 0; i < n && scanCount < SCAN_MAX; i++) {
+      scanList[scanCount].ssid = WiFi.SSID(i);
+      scanList[scanCount].rssi = WiFi.RSSI(i);
+      scanList[scanCount].ch   = (uint8_t)WiFi.channel(i);
+      scanList[scanCount].enc  = (uint8_t)WiFi.encryptionType(i);
+      const uint8_t* b = WiFi.BSSID(i);
+      if (b) memcpy(scanList[scanCount].bssid, b, 6);
+      else   memset(scanList[scanCount].bssid, 0, 6);
+      scanCount++;
+    }
+    WiFi.scanDelete();
+    logf("[CFG] 扫描到 %d 个 AP\n", scanCount);
+  }
+  web.sendHeader("Location", "/config", true);
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(302, "text/plain", "");
+}
+
+// 选中的 WiFi：填密码页
+void handleWifiSet() {
+  String ssid = web.arg("ssid");
+  String b;
+  b += F("<div class=\"card\"><h1>连接 WiFi</h1>");
+  b += F("<p style=\"color:#94a3b8\">将要连接：<b>"); b += htmlEscape(ssid); b += F("</b></p>");
+  b += F("<form method=\"post\" action=\"/wifisave\">");
+  b += F("<input type=\"hidden\" name=\"ssid\" value=\""); b += htmlEscape(ssid); b += F("\">");
+  b += F("<label>WiFi 密码（开放网络留空）</label><input name=\"pass\" type=\"password\" placeholder=\"输入密码\">");
+  b += F("<button class=\"btn\" type=\"submit\">保存并连接</button></form>");
+  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/config\">返回设置</a>");
+  b += F("<a class=\"btn sec\" href=\"/wifiscan\">重新扫描</a></div></div>");
+  b += F("<div class=\"s\">ESP32 只支持 2.4G；若是 5G/双频合一网络会连不上。<br>");
+  b += F("<b>只有连接成功才会保存配置</b>；密码错误会直接在本页提示，不会保存错误密码。</div>");
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "text/html; charset=utf-8", pageWrap("连接 WiFi", b));
+}
+
+// 保存 WiFi 凭据：先【只发起连接、不落盘】，结果交给 /wifiresult 判定
+// （密码错就直接回配网界面报错，绝不留错误密码让后台反复重连把 AP 打死）
+void handleWifiSave() {
+  String ssid = web.arg("ssid"); ssid.trim();
+  String pass = web.arg("pass");   // 密码不 trim，首尾空格也算内容
+  if (!ssid.length() || !safeField(ssid, 32) || !safeField(pass, 63)) {
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(400, "text/html; charset=utf-8", pageWrap("参数错误",
+      "<div class=\"card\"><p>SSID 或密码含非法字符/超长。</p>"
+      "<div class=\"btns\"><a class=\"btn sec\" href=\"/config\">返回设置</a></div></div>"));
+    return;
+  }
+  // 记录本次尝试；先不开自动重连——密码错时只试一次，不让驱动层每 30s 锤 AP 信标（否则「热点又没了」）
+  attemptSsid = ssid; attemptPass = pass; attemptStart = millis(); attemptActive = true;
+  attemptRetries = 0; attemptSeenCh = 0;
+  WiFi.setAutoReconnect(false);
+  connectUplink(ssid, pass, 0, nullptr);   // 内部先扫一次定位信道 + 记录 BSSID 再直连，避免 NO_AP_FOUND
+  logf("[CFG] 配网尝试：SSID=\"%s\" 密码 %u 位（结果将在配网界面显示）\n",
+       ssid.c_str(), (unsigned)pass.length());
+  web.sendHeader("Location", "/wifiresult", true);
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(303, "text/plain", "");
+}
+
+// 配网结果页：无 JS，靠 meta refresh 每 2 秒自动刷新本页轮询连接结果
+void handleWifiResult() {
+  if (!attemptActive) {   // 没有进行中的尝试，直接回设置
+    web.sendHeader("Location", "/config", true);
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(302, "text/plain", "");
+    return;
+  }
+  bool ok = (WiFi.status() == WL_CONNECTED);
+  uint32_t elapsed = millis() - attemptStart;
+  // 确定性失败（近期出现密码错/找不到 AP 等原因）→ 不必等满超时，提前结束等待。
+  // 注意：原因 2（AUTH_EXPIRE）不在此列——那是认证握手超时、多为瞬时失败，走下面的自动重试。
+  bool terminal = (millis() - lastDisconnectMs < 4000) &&
+    (lastDisconnectReason==202 || lastDisconnectReason==201 ||
+     lastDisconnectReason==15  || lastDisconnectReason==204 ||
+     lastDisconnectReason==23);
+
+  // AUTH_EXPIRE(2)：AP 没在时限内回应认证请求（上行信号边缘/路由器忙碌），重试常能连上。
+  // 自动重试几次：直连已定位信道（不重扫，不打断射频），用尽才判失败。
+  if (!ok && !terminal && (millis() - lastDisconnectMs < 4000) &&
+      lastDisconnectReason == 2 && attemptRetries < ATTEMPT_RETRY_MAX) {
+    attemptRetries++;
+    logf("[CFG] 认证超时(AUTH_EXPIRE)，自动重试 %u/%u（此错误多为瞬时，重试常能连上）\n",
+         (unsigned)attemptRetries, (unsigned)ATTEMPT_RETRY_MAX);
+    connectUplink(attemptSsid, attemptPass, attemptSeenCh, upBssid);
+  }
+
+  if (ok) {   // ★ 连上才算配好：落盘 + 开自动重连 + 开 NAPT
+    saveConfig(effUrl, effAp, attemptSsid, attemptPass, effMode, effAllow, effBlock);
+    WiFi.setAutoReconnect(true);
+    bool naptOk = WiFi.AP.enableNAPT(true);
+    hasUplink = true; attemptActive = false;
+    logf("[CFG] 配网成功：SSID=\"%s\" 已保存 | NAPT %s\n", attemptSsid.c_str(),
+         naptOk ? "已开" : "开启失败!");
+    String b;
+    b += F("<div class=\"card\"><h1 style=\"color:#22c55e\">✅ 连接成功</h1>");
+    b += F("<p>已连上 <b>"); b += htmlEscape(attemptSsid);
+    b += F("</b>，并可以上网（NAPT "); b += naptOk ? F("已开") : F("开启失败，看日志"); b += F("）。</p>");
+    b += F("<div class=\"btns\"><a class=\"btn\" href=\"/\">返回首页</a>");
+    b += F("<a class=\"btn sec\" href=\"/config\">设置</a></div></div>");
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "text/html; charset=utf-8", pageWrap("连接成功", b));
+    return;
+  }
+  if (terminal || (lastDisconnectReason == 2 && attemptRetries >= ATTEMPT_RETRY_MAX &&
+                   millis() - lastDisconnectMs < 4000) || elapsed > 25000) {
+    // 失败：不落盘，停掉重连避免锤 AP，回配网界面报错
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false, false);
+    attemptActive = false;
+    String b;
+    b += F("<div class=\"card\"><h1 style=\"color:#ef4444\">❌ 连接失败</h1>");
+    b += F("<p>没能连上 <b>"); b += htmlEscape(attemptSsid); b += F("</b>。</p>");
+    b += F("<p class=\"err\">"); b += provFailHint(lastDisconnectReason); b += F("</p>");
+    b += F("<div class=\"btns\"><a class=\"btn\" href=\"/wifiset?ssid=");
+    b += urlEncode(attemptSsid); b += F("\">返回重试</a>");
+    b += F("<a class=\"btn sec\" href=\"/wifiscan\">重新扫描</a>");
+    b += F("<a class=\"btn sec\" href=\"/wififorce\">仍要保存此配置</a>");
+    b += F("<a class=\"btn sec\" href=\"/config\">设置</a></div></div>");
+    b += F("<div class=\"s\">提示：ESP32 只支持 2.4G；5G / 双频合一网络会连不上。密码区分大小写。<br>");
+    b += F("若确实无误但仍连不上（如企业网络/特殊加密），可点「仍要保存此配置」先存着，设备会在后台持续重试。</div>");
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "text/html; charset=utf-8", pageWrap("连接失败", b));
+    return;
+  }
+  // 还在连：等待页面（meta refresh 轮询，无需 JS，兼容 CNA 迷你浏览器）
+  String b;
+  b += F("<meta http-equiv=\"refresh\" content=\"2\">");
+  b += F("<div class=\"card\"><h1>正在连接…</h1>");
+  b += F("<p>正在连接 <b>"); b += htmlEscape(attemptSsid);
+  b += F("</b>，已等待 "); b += String((unsigned)(elapsed / 1000)); b += F(" 秒…</p>");
+  b += F("<p class=\"s\">这是 2.4G 网络，ESP32 不支持 5G。请稍候，页面会自动刷新。</p>");
+  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/config\">取消</a></div></div>");
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "text/html; charset=utf-8", pageWrap("正在连接", b));
+}
+
+// 执意保存：即使当前连不上，也把这次尝试的 SSID/密码落盘，并让设备后台持续重试
+void handleWifiForce() {
+  if (!attemptActive) {        // 没有进行中的尝试，直接回设置
+    web.sendHeader("Location", "/config", true);
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(302, "text/plain", "");
+    return;
+  }
+  bool ok = (WiFi.status() == WL_CONNECTED);
+  if (ok) {                    // 万一这会儿连上了，走正常「连上才算配好」路径
+    web.sendHeader("Location", "/wifiresult", true);
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(302, "text/plain", "");
+    return;
+  }
+  // 落盘（即使没连上），后台持续重试；consecAuthFail 从 0 起算，给满 AUTH_FAIL_LIMIT 次机会
+  saveConfig(effUrl, effAp, attemptSsid, attemptPass, effMode, effAllow, effBlock);
+  consecAuthFail = 0;
+  WiFi.setAutoReconnect(true);   // 后台静默重试，不在 uplinkTick 里锤 AP
+  attemptActive = false;
+  logf("[CFG] 执意保存配置：SSID=\"%s\" 已存盘，设备将在后台持续重试连接\n", attemptSsid.c_str());
+  String b;
+  b += F("<div class=\"card\"><h1 style=\"color:#22c55e\">✅ 已保存配置</h1>");
+  b += F("<p>已保存 <b>"); b += htmlEscape(attemptSsid);
+  b += F("</b> 的凭据，但当前尚未连上。设备会在后台持续尝试连接。</p>");
+  b += F("<p class=\"err\">未连上原因："); b += provFailHint(lastDisconnectReason); b += F("</p>");
+  b += F("<div class=\"btns\"><a class=\"btn\" href=\"/\">返回首页</a>");
+  b += F("<a class=\"btn sec\" href=\"/config\">设置</a>");
+  b += F("<a class=\"btn sec\" href=\"/logs\">查看日志</a></div></div>");
+  b += F("<div class=\"s\">若密码确实错误，后台重试若干次后会自动停重连以保护热点；可到设置页点「重新连接」再试，配置不会丢。</div>");
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "text/html; charset=utf-8", pageWrap("已保存", b));
+}
+
+// 配网失败原因中文提示（按 ESP32 wifi_err_reason_t 常见值）
+const char* provFailHint(uint8_t r) {
+  switch (r) {
+    case 202: return "认证失败：密码错误（最常见）。请检查大小写与特殊字符。";
+    case 15:  case 204: return "握手超时：密码可能错误，或路由器不支持该加密方式。";
+    case 2:   case 23:  return "认证失败：密码错误或 802.1X 企业网络限制。";
+    case 201: return "找不到该 WiFi：SSID 不存在 / 离太远 / 这是 5G 或双频合一路由（ESP32 只支持 2.4G）。";
+    default:  return "连接超时或未知原因；请确认是 2.4G、信号足够、密码正确。";
+  }
+}
+
+// 拼 href 查询参数：把 SSID 做最小 URL 编码（空格→%20，保留其它可见字符）
+String urlEncode(const String& s) {
+  String o;
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == ' ') o += F("%20");
+    else if (c == '&' || c == '=' || c == '?' || c == '#' || c == '%' || c == '+')
+      { char t[4]; snprintf(t, sizeof(t), "%%%02X", (unsigned char)c); o += t; }
+    else o += c;
+  }
+  return o;
+}
+
+// 日志页：实时显示
+void handleLogs() {
+  String b;
+  b += F("<meta http-equiv=\"refresh\" content=\"3\">");
+  b += F("<div class=\"card\"><h1>日志</h1>");
+  b += F("<p style=\"color:#94a3b8;font-size:13px;margin:0 0 10px\">上行：<b>");
+  b += hasUplink ? F("已连接") : F("未连接"); b += F("</b> · 模式："); b += modeName(effMode);
+  b += F(" · 每 3 秒自动刷新</p><pre>");
+  String snap = logBufSnapshot();
+  b += htmlEscape(snap.length() ? snap : String(F("（暂无日志）")));
+  b += F("</pre></div>");
+  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/\">返回首页</a>");
+  b += F("<a class=\"btn sec\" href=\"/config\">设置</a></div>");
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "text/html; charset=utf-8", pageWrap("日志", b));
+}
+
+// ===================== DNS 转发核心（已验证稳定）=====================
+uint16_t dnsId(const uint8_t* p, int n) {
+  return n >= 2 ? (uint16_t)((p[0] << 8) | p[1]) : 0;
+}
+void addUpstream(IPAddress ip) {
+  if (uint32_t(ip) == 0) return;
+  for (int i = 0; i < dnsUpCount; i++) if (dnsUp[i] == ip) return;
+  if (dnsUpCount < DNS_UP_MAX) dnsUp[dnsUpCount++] = ip;
+}
+void initUpstreamDns() {
+  dnsUpCount = 0; dnsUpIdx = 0; dnsFailStreak = 0;
+  addUpstream(WiFi.dnsIP(0));
+  addUpstream(WiFi.dnsIP(1));
+  addUpstream(WiFi.gatewayIP());
+  addUpstream(IPAddress(223, 5, 5, 5));
+  addUpstream(IPAddress(119, 29, 29, 29));
+  addUpstream(IPAddress(8, 8, 8, 8));
+}
+// 转发 socket 绑 STA 本地 IP，双模下出向才走 STA 口（而不是 AP 口，AP 口无外网路由）
+void bindUpstream() {
+  if (uint32_t(WiFi.localIP()) != 0) {
+    if (dnsOut.begin(WiFi.localIP(), 49152))
+      logf("[CP] 转发 socket 已绑到 STA %s:49152（出向走 STA 口）\n", WiFi.localIP().toString().c_str());
+    else dnsOut.begin(49152);
+  } else {
+    dnsOut.begin(49152);
+  }
+}
+void sendDnsToClient(const IPAddress& who, uint16_t port, const uint8_t* buf, int n) {
+  dnsIn.beginPacket(who, port);
+  dnsIn.write(buf, n);
+  dnsIn.endPacket();
+}
+// 先整包复制再改事务号（早期漏 memcpy 致畸形查询，是「放行了却打不开」的根因）
+int buildFwdPacket(const uint8_t* q, int n, uint16_t proxyId, uint8_t* fwd, int fwdCap) {
+  if (n < 2 || n > fwdCap) return 0;
+  memcpy(fwd, q, n);
+  fwd[0] = (uint8_t)(proxyId >> 8);
+  fwd[1] = (uint8_t)(proxyId & 0xFF);
+  return n;
+}
+// 从上级应答里提取第一个 A 记录（IPv4）的 IP，返回 a.b.c.d 顺序的 uint32，失败 0
+uint32_t extractAnswerA(const uint8_t* p, int n) {
+  if (n < 12 || !(p[2] & 0x80)) return 0;            // 必须是应答
+  int ancount = (p[6] << 8) | p[7];
+  if (ancount <= 0) return 0;
+  uint16_t qd = (p[4] << 8) | p[5];
+  int i = 12;
+  for (int k = 0; k < qd; k++) {                       // 跳过 question 段
+    while (i < n) { int l = p[i]; if (l == 0) { i++; break; } if (l & 0xC0) { i += 2; break; } i += 1 + l; }
+    i += 4;
+  }
+  for (int k = 0; k < ancount && i < n; k++) {
+    while (i < n) { int l = p[i]; if (l == 0) { i++; break; } if (l & 0xC0) { i += 2; break; } i += 1 + l; }
+    if (i + 10 > n) return 0;
+    int type = (p[i] << 8) | p[i+1], rdlen = (p[i+8] << 8) | p[i+9];
+    i += 10;
+    if (type == 1 && rdlen == 4 && i + 4 <= n)         // A 记录
+      return ((uint32_t)p[i] << 24) | ((uint32_t)p[i+1] << 16) | ((uint32_t)p[i+2] << 8) | p[i+3];
+    i += rdlen;
+  }
+  return 0;
+}
+// 用缓存 IP 构造 A 应答：直接复制 query 头+question，再补一条 A 记录
+int buildCachedReply(const uint8_t* q, int qend, uint32_t ip, uint8_t* out, int outCap) {
+  if (qend < 12 || qend + 16 > outCap) return 0;
+  memcpy(out, q, qend);
+  out[2] |= 0x80; out[3] = 0x80;                      // QR=1, NOERROR
+  out[6] = 0; out[7] = 1;                             // ANCOUNT=1
+  out[8] = out[9] = out[10] = out[11] = 0;
+  int k = qend;
+  out[k++] = 0xC0; out[k++] = 0x0C;                   // name 指针 → question
+  out[k++] = 0x00; out[k++] = 0x01;                   // type A
+  out[k++] = 0x00; out[k++] = 0x01;                   // class IN
+  out[k++] = 0x00; out[k++] = 0x00; out[k++] = 0x00; out[k++] = 0x3C;  // TTL 60s
+  out[k++] = 0x00; out[k++] = 0x04;                   // rdlength 4
+  out[k++] = (uint8_t)(ip >> 24); out[k++] = (uint8_t)(ip >> 16);
+  out[k++] = (uint8_t)(ip >> 8);  out[k++] = (uint8_t)(ip);
+  return k;
+}
+// DNS 任务主体：独立跑在 core 0（不再占用 loop/core1），避免 Web 服务与 DNS 抢核拖慢转发。
+// 借鉴 XDFWeb：同一次查询并发发给前 3 个上级 DNS，谁先回包用谁（消除「超时才切换」的等待）。
+void dnsTask(void* /*arg*/) {
+  for (;;) {
+  // 1) 上级响应：事务号高 4 位＝在途槽位，回送前还原客户端原 ID
+  //    三路竞速下，同一个 proxyId 发给多个上级：第一个回的匹配成功并清槽，其余因 active=false 被丢弃。
+  for (int loop = 0; loop < 12; loop++) {
+    int r = dnsOut.parsePacket();
+    if (r <= 0) break;
+    if (r > 1460) { dnsOut.clear(); continue; }
+    static uint8_t a[1500];
+    int rn = dnsOut.read(a, r);
+    if (rn < 12 || !(a[2] & 0x80)) continue;
+    uint16_t rid = dnsId(a, rn);
+    int slot = rid >> 12;
+    if (slot >= DNS_PEND_MAX || !dnsPend[slot].active || dnsPend[slot].proxy != rid) continue;
+    a[0] = dnsPend[slot].id >> 8;
+    a[1] = dnsPend[slot].id & 0xFF;
+    sendDnsToClient(dnsPend[slot].who, dnsPend[slot].port, a, rn);
+    // 回填缓存：把上级答的 A 记录按域名存起来，后续同域名查询本地秒回
+    if (dnsPend[slot].host.length()) {
+      uint32_t aip = extractAnswerA(a, rn);
+      if (aip) dnsCachePut(dnsPend[slot].host, aip);
+    }
+    dnsPend[slot].active = false;
+    dnsFailStreak = 0;
+    if (!proved) { proved = true; logf("[CP] DNS 转发实测成功\n"); }
+  }
+  // 2) 超时清理（竞速已大幅降低超时概率，这里只做兜底；不再主动轮换）
+  uint32_t now = millis();
+  for (int i = 0; i < DNS_PEND_MAX; i++) {
+    if (!dnsPend[i].active || now - dnsPend[i].sent <= 1500) continue;
+    dnsPend[i].active = false;
+  }
+  // 3) 客户端查询：未放行＝本地劫持；放行后＝白/黑名单过滤 / 转发
+  for (int loop = 0; loop < 12; loop++) {
+    int len = dnsIn.parsePacket();
+    if (len <= 0) break;
+    IPAddress who = dnsIn.remoteIP();
+    uint16_t  port = dnsIn.remotePort();
+    if (len > 1460) { dnsIn.clear(); continue; }
+    static uint8_t q[1500], resp[512], fwd[1500];
+    int n = dnsIn.read(q, len);
+    if (n < 12) continue;
+    String host;
+    int qend = dnsQuestion(q, n, host);
+    if (qend <= 0) continue;
+    uint16_t qtype = dnsQType(q, qend);
+    uint8_t act = dnsAction(host, unlocked, effMode);
+    if (act == DNS_FORWARD && qtype == 28) act = DNS_LOCAL;   // NAPT 只转 IPv4，逼客户端用 A
+    // ★ 客户端播种（借鉴 XDFWeb）：新设备接入后，前 N 条查询（或 M 秒内）强制答成门户 IP，
+    //   保证各厂商「猜不到的探针域名」也一定看到门户 → 系统必然弹窗。设备一旦真访问了门户
+    //   （seedMarkVisited 由 Web 层置位）就结束播种，转入正常转发，不影响上网。
+    SeedClient* sc = seedFind((uint32_t)who);
+    if (!sc) sc = seedEnsure((uint32_t)who);
+    bool seeding = seedShouldHijack(sc->seeded, sc->qcount, sc->firstMs, millis(), seedWild);
+    if (seeding && act == DNS_FORWARD && !isProbeHost(host) && !isExtraProbe(host)) {
+      act = DNS_LOCAL;
+      sc->qcount++;
+    }
+    // DNS 逐条日志默认关闭：后台服务（steam/epicgames/...）每秒几十条，同步串口写会阻塞 loop，
+    // 拉低整个转发链路。需要排查时串口发 LOG=1 打开。
+    if (verboseLog) {
+      static String lastHost; static uint32_t lastLog = 0;
+      if (host != lastHost || millis() - lastLog > 1000) {
+        const char* tag = act == DNS_FORWARD ? "转发" : (act == DNS_LOCAL ? (unlocked ? "本地应答" : "劫持到门户") : "拒绝");
+        const char* to  = act == DNS_FORWARD ? " -> 上级" : (act == DNS_LOCAL ? (unlocked ? " -> 192.168.4.1(不放行外网)" : " -> 192.168.4.1(未放行)") : " -> NXDOMAIN");
+        logf("[CP] DNS %s %s%s\n", tag, host.c_str(), to);
+        lastHost = host; lastLog = millis();
+      }
+    }
+    if (act == DNS_LOCAL) {
+      int rn = buildLocalReply(q, qend, qtype, apIP, resp, (int)sizeof(resp));
+      if (rn > 0) sendDnsToClient(who, port, resp, rn);
+      continue;
+    }
+    if (act == DNS_DENY) {
+      int rn = buildNxDomain(q, qend, resp, (int)sizeof(resp));
+      if (rn > 0) sendDnsToClient(who, port, resp, rn);
+      continue;
+    }
+    // ★ 放行类 A 查询先查缓存：命中直接本地应答，零转发、零等待（治「反复查同样域名导致卡」）
+    if (act == DNS_FORWARD && qtype == 1) {
+      uint32_t cachedIp = 0;
+      if (dnsCacheGet(host, &cachedIp)) {
+        int rn = buildCachedReply(q, qend, cachedIp, resp, (int)sizeof(resp));
+        if (rn > 0) sendDnsToClient(who, port, resp, rn);
+        continue;
+      }
+    }
+    int slot = -1;
+    for (int i = 0; i < DNS_PEND_MAX; i++) if (!dnsPend[i].active) { slot = i; break; }
+    // 槽满：覆盖「最早发出」的那个（而非静默丢弃新查询——丢弃会让客户端干等超时重传）
+    if (slot < 0) {
+      uint32_t oldest = 0xFFFFFFFF;
+      for (int i = 0; i < DNS_PEND_MAX; i++)
+        if (dnsPend[i].sent < oldest) { oldest = dnsPend[i].sent; slot = i; }
+    }
+    if (slot < 0 || dnsUpCount == 0) continue;
+    uint16_t proxyId = (uint16_t)((slot << 12) | (dnsTxSeq++ & 0x0FFF));
+    int fn = buildFwdPacket(q, n, proxyId, fwd, (int)sizeof(fwd));
+    dnsPend[slot].active = true; dnsPend[slot].who = who; dnsPend[slot].port = port;
+    dnsPend[slot].id = dnsId(q, n); dnsPend[slot].proxy = proxyId; dnsPend[slot].sent = millis();
+    dnsPend[slot].host = host;   // 应答回来时据此回填缓存
+    if (fn > 0) {
+      // ★ 三路并发竞速：同一事务号同时发给前 3 个上级，谁先回包用谁。
+      //   消除了旧逻辑「发给单个 → 超时 → 切换 → 再试」的秒级等待（日志里大量"连续超时切换"的根因）。
+      int raceN = dnsUpCount < 3 ? dnsUpCount : 3;
+      int sentOk = 0;
+      for (int u = 0; u < raceN; u++) {
+        dnsOut.beginPacket(dnsUp[u], 53);
+        dnsOut.write(fwd, fn);
+        if (dnsOut.endPacket()) sentOk++;
+      }
+      if (sentOk == 0) {
+        // 三路全失败才释放槽（单路失败无所谓，其他路可能成功回包）
+        uint32_t t = millis();
+        if (t - lastSendErrLog > 3000)
+          logf("[CP] !! DNS 三路上级全部发送失败 | STA状态=%d IP=%s GW=%s\n",
+               (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str());
+        lastSendErrLog = t;
+        dnsPend[slot].active = false;
+      }
+    }
+  }
+    delay(1);   // 任务内让出 CPU：单轮最多处理 12+12 个包，避免长时间霸占 core 0
+  }
+}
+
+// ===================== 上级 WiFi 状态自愈（非阻塞）=====================
+void uplinkLog(const char* tag) {
+  int st = (int)WiFi.status();
+  logf("[CP] %s | 生效SSID=\"%s\" 密码长度=%u | status=%d(%s) | IP=%s | RSSI=%d\n",
+       tag, effSta.c_str(), (unsigned)effPass.length(), st, wifiStatusText(st),
+       WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
+}
+// 指定信道直连上级 AP。
+// 关键：AP_STA 单射频下，softAP 钉死在某信道后，STA 若做「盲扫全信道」去关联，
+// 常常因为射频被 AP 占用而漏掉目标 → 报 NO_AP_FOUND（即使扫描明明能看到它）。
+// 这里先尽量定位目标信道、再 begin(ssid,pass,ch) 直连，绕开盲扫的坑。
+// knownCh<=0 时先扫一次拿信道；扫不到就退回盲扫 begin（不指定信道）。
+void connectUplink(const String& ssid, const String& pass, int knownCh, const uint8_t* bssid) {
+  int ch = knownCh;
+  if (ch <= 0 || !bssid) {
+    // 扫描一次：既定位信道，也记下信号最强的同名 AP 的 BSSID（防同 SSID 中继选错弱 BSS）
+    int n = WiFi.scanNetworks(false, true);
+    int best = -1000;
+    for (int i = 0; i < n; i++) {
+      if (WiFi.SSID(i) != ssid) continue;
+      if (ch <= 0) ch = WiFi.channel(i);
+      if ((int)WiFi.RSSI(i) > best) {
+        best = WiFi.RSSI(i);
+        const uint8_t* b = WiFi.BSSID(i);
+        if (b) memcpy(upBssid, b, 6);
+      }
+    }
+    WiFi.scanDelete();
+  }
+  if (ch > 0) attemptSeenCh = ch;   // 记下定位到的信道，瞬时失败自动重试时直连，不再全信道扫描
+  WiFi.disconnect(false, false);
+  if (ch > 0) {
+    // 第 4 参 BSSID：锁定扫描到的那个具体 AP（同 SSID 多 AP 时避免连到信号差的那个）
+    bool haveBssid = false;
+    for (int i = 0; i < 6; i++) if (bssid && bssid[i]) { haveBssid = true; break; }
+    WiFi.begin(ssid.c_str(), pass.c_str(), (int32_t)ch, haveBssid ? bssid : nullptr);
+    logf("[CP] 直连上级 AP（信道=%d%s）\n", ch, haveBssid ? " + BSSID锁定" : "");
+  }
+  else        { WiFi.begin(ssid.c_str(), pass.c_str());                logf("[CP] 直连上级 AP（盲扫信道）\n"); }
+}
+void forceUplinkRetry() {
+  if (!effSta.length()) { logf("[CP] 上级 WiFi 名为空，先在设置里配网\n"); return; }
+  // 注意：这是用户显式触发的重连（RETRY 命令 / 网页改了 WiFi），可以打断 AP 信标一次，
+  // 属于预期行为。但绝不要在循环里周期性调用它（那才是「热点又没了」的真凶）。
+  uplinkRetryAt = 0; consecAuthFail = 0;
+  connectUplink(effSta, effPass, lastUpCh, upBssid);   // 带上已知信道 + BSSID 直连，绕开 NO_AP_FOUND，且不再全信道扫描打断射频
+  logf("[CP] 立即重连上级 WiFi：SSID=\"%s\" 密码长度=%u\n", effSta.c_str(), (unsigned)effPass.length());
+}
+void uplinkTick() {
+  // ---- 失败保护期到点：自动恢复一次（只此一次，不是周期锤）----
+  // 旧版连续失败后 setAutoReconnect(false) 就再也不连了，上级永久离线；这里做退避自愈。
+  if (uplinkRetryAt && millis() >= uplinkRetryAt && effSta.length()) {
+    uplinkRetryAt = 0;
+    consecAuthFail = 0;
+    WiFi.setAutoReconnect(true);
+    logf("[CP] 3 分钟失败保护期结束，自动重试上级 WiFi（信道=%d + BSSID 锁定）\n", lastUpCh);
+    connectUplink(effSta, effPass, lastUpCh, upBssid);
+    return;   // 让这次连接独立跑，心跳 30s 后再报状态
+  }
+
+  // 注意：曾有「连续断线 5 分钟 ESP.restart() 看门狗」，已移除。
+  // 原因：reason 15/201 是密码/兼容性问题，重启解决不了，反而每 5 分钟定时把热点搞没。
+  // 上级重连只由上面的「3 分钟退避重试」+ setAutoReconnect 驱动层负责，热点永不主动重启。
+  if (millis() - lastWifiCheck < 30000) return;   // 30s 一次心跳，绝不做高频动作
+  lastWifiCheck = millis();
+  bool now = (WiFi.status() == WL_CONNECTED);
+  // NAPT 开关已由 onStaGotIp / onStaDisconnected 事件驱动；这里只在「状态衔接异常」时兜底补一次，
+  // 绝不主动调 WiFi.begin() 重连（AP_STA 单射频下每次重连扫描都会打断 AP 信标 → 热点又没了）。
+  if (now && !hasUplink) {
+    hasUplink = true;
+    WiFi.AP.enableNAPT(true); initUpstreamDns(); bindUpstream();
+    logf("[CP] 兜底：检测到已连上但 NAPT 未开，已补开\n");
+  }
+  if (now) {
+    int r = WiFi.RSSI();
+    logf("[CP] 心跳：上级 WiFi 正常 | 信号=%d dBm | 可用内存=%u KB | 上级信道=%d(热点自动跟随)%s\n",
+         r, (unsigned)(ESP.getFreeHeap() / 1024), WiFi.channel(),
+         r < -75 ? "（偏弱：建议把板子挪近路由器或换个少人用的信道，可显著降低延迟/丢包）" : "");
+  }
+  else if (effSta.length()) {
+    if (uplinkRetryAt)
+      logf("[CP] 心跳：上级 WiFi 未连（失败保护中，约 %u 秒后自动重试）\n",
+           (unsigned)((uplinkRetryAt - millis()) / 1000));
+    else
+      logf("[CP] 心跳：上级 WiFi 未连（setAutoReconnect 驱动层自动重连中）\n");
+  }
+}
+
+// ===================== 串口命令（网页控制台走这条）=====================
+void runCommand(String line) {
+  line.trim();
+  if (line.startsWith("SET URL=")) {
+    String v = line.substring(8); v.trim();
+    if (!validUrl(v)) { Serial.println(F("[CFG] ERR 网址不合法")); return; }
+    saveConfig(v, effAp, effSta, effPass, effMode, effAllow, effBlock);
+    logf("[CFG] OK 网址已改为 %s\n", effUrl.c_str());
+  } else if (line.startsWith("SET MODE=")) {
+    String v = line.substring(9); v.trim();
+    if (v != "0" && v != "1" && v != "2") { Serial.println(F("[CFG] ERR 模式只能是 0/1/2")); return; }
+    int m = v == "1" ? 1 : (v == "2" ? 2 : 0);
+    saveConfig(effUrl, effAp, effSta, effPass, m, effAllow, effBlock);
+    logf("[CFG] OK 模式=%d 立即生效\n", effMode);
+  } else if (line.startsWith("SET ALLOW=")) {
+    String v = line.substring(10); v.trim();
+    if (!safeField(v, 200)) { Serial.println(F("[CFG] ERR 放行域名非法")); return; }
+    saveConfig(effUrl, effAp, effSta, effPass, effMode, v, effBlock);
+    logf("[CFG] OK 放行域名=%s\n", v.length() ? v.c_str() : "(自动)");
+  } else if (line.startsWith("SET BLOCK=")) {
+    String v = line.substring(10); v.trim();
+    if (!safeField(v, 200)) { Serial.println(F("[CFG] ERR 屏蔽域名非法")); return; }
+    saveConfig(effUrl, effAp, effSta, effPass, effMode, effAllow, v);
+    logf("[CFG] OK 屏蔽域名=%s\n", v.length() ? v.c_str() : "(空)");
+  } else if (line.startsWith("SET STA=")) {
+    String v = line.substring(8); v.trim();
+    if (!v.length() || !safeField(v, 32)) { Serial.println(F("[CFG] ERR 上级 WiFi 名非法")); return; }
+    saveConfig(effUrl, effAp, v, effPass, effMode, effAllow, effBlock);
+    logf("[CFG] OK 上级 WiFi 名=%s\n", effSta.c_str()); forceUplinkRetry();
+  } else if (line.startsWith("SET PASS=")) {
+    String v = line.substring(9);
+    if (!v.length() || !safeField(v, 63)) { Serial.println(F("[CFG] ERR 上级密码非法")); return; }
+    saveConfig(effUrl, effAp, effSta, v, effMode, effAllow, effBlock);
+    logf("[CFG] OK 上级密码=%u 位\n", (unsigned)effPass.length()); forceUplinkRetry();
+  } else if (line == "RETRY") {
+    forceUplinkRetry();
+  } else if (line == "SHOW" || line == "WIFI") {
+    logf("[CFG] URL=%s | 模式=%s | 放行=%s | 屏蔽=%s | AP=%s | STA=%s | 来源=%s\n",
+         effUrl.c_str(), modeName(effMode).c_str(),
+         effAllow.length() ? effAllow.c_str() : "(自动=网址域名)",
+         effBlock.length() ? effBlock.c_str() : "(空)",
+         effAp.c_str(), effSta.c_str(), usingSaved ? "网页" : "出厂");
+    logf("[CFG] 最近断开：%u - %s | %s\n", lastDisconnectReason, lastDisconnectName,
+         wifiReasonHint(lastDisconnectName));
+    uplinkLog("[CFG] 上级 WiFi 实时状态");
+  } else if (line == "SCAN") {
+    Serial.println(F("[SCAN] 扫描 2.4G 附近 WiFi..."));
+    int16_t n = WiFi.scanNetworks(false, true);
+    if (n < 0) { Serial.printf("[SCAN] 失败 code=%d\n", n); return; }
+    Serial.printf("[SCAN] 共 %d 个 AP：\n", n);
+    for (int16_t i = 0; i < n; i++)
+      Serial.printf("[SCAN] %4d  Ch%2d  %-8s %s\n", (int)WiFi.RSSI(i),
+                    (int)WiFi.channel(i), encShort((uint8_t)WiFi.encryptionType(i)),
+                    WiFi.SSID(i).c_str());
+    WiFi.scanDelete();
+  } else if (line == "LOCK") {
+    unlocked = false; proved = false;
+    for (int i = 0; i < DNS_PEND_MAX; i++) dnsPend[i].active = false;
+    logf("[CP] 已锁回门户（停止放行）\n");
+  } else if (line == "LOG=1") {
+    verboseLog = true;  logf("[CFG] DNS 详细日志=开\n");
+  } else if (line == "LOG=0") {
+    verboseLog = false; logf("[CFG] DNS 详细日志=关（默认）\n");
+  } else if (line == "SEED=1") {
+    seedWild = true; seedResetAll();
+    logf("[CFG] 播种：强制全劫持开（调试用，客户端仍访问不到外网）\n");
+  } else if (line == "SEED=0") {
+    seedWild = false; seedResetAll();
+    logf("[CFG] 播种：恢复默认（仅新客户端前 %d 条查询劫持）\n", SEED_MAX_Q);
+  } else if (line == "SEED?") {
+    int act = 0; for (int i = 0; i < SEED_CLIENT_MAX; i++) if (seedClients[i].used) act++;
+    logf("[CFG] 播种客户端 %d 台 | 强制全劫持=%s | 学到的探针=%s\n", act,
+         seedWild ? "开" : "关", extraProbeHosts.length() ? extraProbeHosts.c_str() : "(无)");
+  } else if (line == "RESET") {
+    clearConfig(); logf("[CFG] OK 已恢复出厂默认\n");
+  } else if (line == "REBOOT") {
+    logf("[CFG] 重启中…\n"); delay(200); ESP.restart();
+  } else if (line.length()) {
+    Serial.println(F("[CFG] 命令: SET URL= | SET MODE=0|1|2 | SET ALLOW= | SET BLOCK= |"
+                     " SET STA= | SET PASS= | SHOW | SCAN | RETRY | LOCK | LOG=1|0 |"
+                     " SEED=1|0|? | RESET | REBOOT"));
+  }
+}
+void handleSerial() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (serialLine.length()) { runCommand(serialLine); serialLine = ""; }
+    } else if (serialLine.length() < 256) {
+      serialLine += c;
+    }
+  }
+}
+
+// ===================== setup / loop =====================
+void setup() {
+  Serial.begin(115200);
+  logBuf = "";
+  logf("\n[CP] 极简门户 v2 启动\n");
+  loadConfig();
+  logf("[CP] 生效上级 WiFi：SSID=\"%s\" 密码长度=%u | 来源=%s\n",
+       effSta.c_str(), (unsigned)effPass.length(),
+       usingSaved ? "NVS(网页/串口保存)" : "固件出厂默认");
+  if (!effSta.length())
+    logf("[CP] !! 上级 WiFi 名为空：不会调用 WiFi.begin()。去 /config 配网或恢复出厂。\n");
+
+  // AP_STA 双模：热点钉在扫描到的上级信道（见下方 softAP），与 STA 同信道，单射频才不会错位。
+  // 注意：不要在 WiFi.mode()（内部已 esp_wifi_start）之后调 esp_wifi_set_country_code——
+  // 该 API 必须在 start 之前调用，否则会切换 PHY init data、扰乱 softAP 信道导致热点消失（已踩坑，勿加回）。
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);   // 最大发射功率：改善 AP/STA 双向信号，降低延迟与丢包
+  WiFi.setAutoReconnect(true);   // 驱动层持续自动重连
+  WiFi.setSleep(false);          // 关 STA 省电，防连上后掉线
+  // ---- 以下为 ESP32 单射频中继的「降延迟」旋钮（数据流由底层 NAPT 转发，这些直接作用于 WiFi 驱动）----
+  // 注：AMPDU 帧聚合的开关在 IDF v5.5 只能在 esp_wifi_init 时通过 wifi_init_config_t 设置，
+  //     Arduino 核心内部已固定初始化，固件层无运行时 API 可关（已核实 esp_wifi.h，勿再尝试）。
+  // 1) STA 锁定 20MHz 带宽：拥塞信道上比 40MHz 更稳，减少因信道绑定失败导致的重传/延迟尖刺。
+  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+  // 2) 明确关闭电源管理（setSleep(false) 之上再加一层保险，避免驱动偷偷进入省电轮询）。
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  logf("[CP] 已应用 ESP32 中继降延迟旋钮：STA带宽=20MHz | 省电=关\n");
+  WiFi.onEvent(onStaDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent(onStaGotIp,        ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  WiFi.onEvent(onApStart,         ARDUINO_EVENT_WIFI_AP_START);   // AP 因信道变化重启后补开 NAPT
+  WiFi.onEvent(onApStaConnected,  ARDUINO_EVENT_WIFI_AP_STACONNECTED);
+  WiFi.onEvent(onApStaDisconnected, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED);
+
+  int upCh = 0;
+  if (effSta.length() > 0) {
+    logf("[CP] 启动扫描：找上级 AP 信道...\n");
+    int n = WiFi.scanNetworks(false, true);
+    if (n <= 0) { delay(500); n = WiFi.scanNetworks(false, true); }
+    int bestRssi = -1000; uint8_t bestEnc = 255;
+    for (int i = 0; i < n; i++) {
+      if (WiFi.SSID(i) != effSta) continue;
+      if (upCh == 0) upCh = WiFi.channel(i);
+      if ((int)WiFi.RSSI(i) > bestRssi) {
+        bestRssi = WiFi.RSSI(i);
+        bestEnc = WiFi.encryptionType(i);
+        const uint8_t* b = WiFi.BSSID(i);
+        if (b) memcpy(upBssid, b, 6);
+      }
+    }
+    WiFi.scanDelete();
+    if (bestEnc != 255)
+      logf("[CP] 上级 AP 加密=%s | RSSI=%d dBm%s\n", encShort(bestEnc), bestRssi,
+           (bestEnc==WIFI_AUTH_WPA3_PSK || bestEnc==WIFI_AUTH_WPA2_WPA3_PSK)
+             ? "（WPA3/混合：若 4WAY_HANDSHAKE_TIMEOUT，请把路由器改成 WPA2-PSK AES）" : "");
+  }
+  logf("[CP] 上级 AP \"%s\" 信道=%d%s\n", effSta.c_str(), upCh,
+       upCh ? "" : "（未扫到，按默认信道起 AP，STA 持续重试）");
+
+  WiFi.softAPConfig(apIP, apIP, netMask, IPAddress(0, 0, 0, 0), apIP);
+  // 热点信道钉死到「扫描到的上级信道」——这是本机验证过热点稳定的写法。
+  // 曾试过 channel=0 让 IDF 自动跟随，但配合国家码调用会扰乱 softAP 信道配置导致热点消失，已回退。
+  if (upCh > 0) WiFi.softAP(effAp.c_str(), nullptr, upCh);
+  else          WiFi.softAP(effAp.c_str(), nullptr, 1);   // 没扫到上级也钉 1，绝不留 0 自动
+  logf("[CP] 热点已启动 SSID=\"%s\" 信道=%d | AP IP=%s\n",
+       effAp.c_str(), upCh > 0 ? upCh : 1, WiFi.softAPIP().toString().c_str());
+
+  if (effSta.length() > 0) {
+    // 非阻塞：发起 STA 连接后立刻继续，连接结果由 onStaGotIp 事件检测到后开 NAPT。
+    // 绝不在此 delay 卡 12s——既拖慢 Web 服务上线，又没必要（AP 已先起好，手机此刻就能连）。
+    // 直连到扫描到的信道（upCh），绕开「盲扫漏掉目标 → NO_AP_FOUND」的单射频坑。
+    connectUplink(effSta, effPass, upCh, upBssid);
+    logf("[CP] 已发起上级 WiFi 连接（非阻塞，结果看后续日志）\n");
+  }
+  hasUplink = false;   // 由 uplinkTick() 真正连上后再置 true 并开 NAPT
+  if (hasUplink) {
+    bool naptOk = WiFi.AP.enableNAPT(true);
+    logf("[CP] NAPT %s（放行后能真上网）\n", naptOk ? "已开" : "开启失败!");
+  }
+  uplinkLog(hasUplink ? "上级 WiFi 已连上" : "上级 WiFi 未连上（热点仍可弹页）");
+
+  initUpstreamDns();
+  if (!dnsIn.begin(apIP, DNS_PORT)) logf("[CP] 致命：DNS 53 端口绑定失败\n");
+  bindUpstream();
+  logf("[CP] DNS 服务就绪（独立任务/core0 + 三路竞速 + 客户端播种）| 上级候选 %d 个 | 首选 %s\n",
+       dnsUpCount, dnsUpCount ? dnsUp[0].toString().c_str() : "(无)");
+  // DNS 独立任务钉 core 0：从 loop/core1 移走，避免和 WebServer/lwIP 抢核拖慢数据转发。
+  // 栈 4096 足够（报文缓冲是 static），优先级 2。
+  xTaskCreatePinnedToCore(dnsTask, "dns", 4096, nullptr, 2, nullptr, 0);
+
+  // 各系统连通性探测端点（返回期望答案，CNA 才会自动关闭）
+  const char* PROBE_PATHS[] = {
+    "/hotspot-detect.html", "/generate_204", "/gen_204",
+    "/connecttest.txt", "/ncsi.txt", "/fwlink",
+    "/success.txt", "/success.html", "/canonical.html",
+    "/library/test/success.html"
+  };
+  for (const char* p : PROBE_PATHS) web.on(p, probeResponse);
+
+  web.on("/", handleRoot);
+  web.on("/go", handleGo);
+  web.on("/config", HTTP_GET, []() { handleConfig(""); });
+  web.on("/save", HTTP_POST, []() {
+    String oldSta = effSta, oldPass = effPass;
+    String u     = web.arg("url");   u.trim();
+    String ap    = web.arg("ap");    ap.trim();
+    String sta   = web.arg("sta");   sta.trim();
+    String p     = web.arg("pass");
+    String allow = web.arg("allow"); allow.trim();
+    String block = web.arg("block"); block.trim();
+    String modeS = web.arg("mode");  modeS.trim();
+    if (!sta.length()) sta = effSta;     // 浏览器常清空未改字段，留空＝保持当前值
+    if (!p.length())   p = effPass;
+    int mode = (modeS == "1") ? 1 : (modeS == "2" ? 2 : 0);
+    if (!validUrl(u) || !safeField(ap, 32) || !safeField(sta, 32) ||
+        !safeField(p, 63) || !safeField(allow, 200) || !safeField(block, 200) || ap.length() == 0) {
+      web.send(400, "text/plain; charset=utf-8",
+               "参数不合法：网址需 http(s)://；热点名不能为空；字段不能含引号/反斜杠/控制字符。");
+      return;
+    }
+    saveConfig(u, ap, sta, p, mode, allow, block);
+    bool wifiChanged = (sta != oldSta || p != oldPass);
+    logf("[CFG] 网页保存 URL=%s 模式=%d 放行=%s 屏蔽=%s\n",
+         effUrl.c_str(), effMode, effAllow.c_str(), effBlock.c_str());
+    if (wifiChanged) { logf("[CFG] 上级 WiFi 已改，立即重连\n"); forceUplinkRetry(); }
+    handleConfig(wifiChanged
+      ? "已保存：上级 WiFi 已立即重连，看日志/串口确认；仅改了热点名才需要重启。"
+      : "已保存：网址/模式/放行域/屏蔽域立即生效；若改了热点名，请点「重启板子」。");
+  });
+  web.on("/wifiscan", handleWifiScan);
+  web.on("/wifiset", handleWifiSet);
+  web.on("/wifisave", HTTP_POST, handleWifiSave);
+  web.on("/wifiresult", HTTP_GET, handleWifiResult);   // 配网结果页：连上才算配好
+  web.on("/wififorce",  HTTP_GET, handleWifiForce);    // 配网失败仍要保存此配置
+  web.on("/logs", handleLogs);
+  web.on("/lock", HTTP_POST, []() {
+    unlocked = false; proved = false;
+    for (int i = 0; i < DNS_PEND_MAX; i++) dnsPend[i].active = false;
+    logf("[CP] 已锁回门户（停止放行）\n");
+    handleConfig("已锁回门户：DNS 恢复劫持，再次放行请回首页点「跳转指定网页」。");
+  });
+  web.on("/reset", HTTP_POST, []() {
+    clearConfig(); logf("[CFG] 网页恢复出厂默认\n");
+    handleConfig("已清除网页配置，回到固件出厂默认值。");
+  });
+  web.on("/reboot", HTTP_POST, []() {
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "text/html; charset=utf-8",
+             pageWrap("重启中", "<div class=\"card\"><p>正在重启，约 3 秒后重新连接 WiFi。</p>"
+                      "<p><a href=/config>返回设置</a></p></div>"));
+    delay(300); ESP.restart();
+  });
+  web.onNotFound([]() {
+    // 无论是否放行，未知路径（含系统的联网探测）一律 302 到门户，保持"有门户"状态、弹窗不自动关。
+    // 放行状态只影响 DNS 转发（正常上网），不影响这里对探测的应答。
+    web.sendHeader("Location", "/", true);
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(302, "text/plain", "");
+  });
+
+  web.begin();
+  logf("[CP] 就绪 | AP=%s | 上行=%s | 模式=%s | TARGET=%s | 配置=%s\n",
+       effAp.c_str(), hasUplink ? "OK" : "无", modeName(effMode).c_str(),
+       effUrl.c_str(), usingSaved ? "网页" : "出厂");
+  logf("[CP] 浏览器打开 http://192.168.4.1 （首页：热点已连接 + 三按钮）\n");
+}
+
+void loop() {
+  uplinkTick();
+  web.handleClient();
+  handleSerial();
+}
