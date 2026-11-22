@@ -56,6 +56,7 @@
 #include <esp_wifi.h>         // esp_wifi_set_ampdu_* / set_bandwidth / set_ps：ESP32 中继降延迟旋钮
 #include <stdarg.h>           // logf 用的 va_list
 #include <string.h>
+#include <errno.h>            // DNS 发送失败时打印 errno，便于区分「无路由」与「内存不足」
 
 // ★★★ 出厂默认值：没有网页配置时生效 ★★★
 const char* TARGET_URL = "https://example.com/";
@@ -90,6 +91,7 @@ IPAddress dnsUp[DNS_UP_MAX];
 int dnsUpCount = 0, dnsUpIdx = 0;
 uint8_t dnsFailStreak = 0;
 uint32_t lastSendErrLog = 0;
+uint32_t boundUpIf = 0;   // dnsOut 当前绑定的 STA 本地 IP；STA 换 IP 时在 dnsTask 内重绑
 
 // 并发在途查询表：不再「一次只留一个」，浏览器一次发 A/AAAA/多域名不会被丢
 #define DNS_PEND_MAX 8
@@ -702,14 +704,13 @@ void handleGo() {
 //  代价（用户已确认接受）：设备状态栏可能显示"无 Internet/需登录"，手机可能询问是否切蜂窝数据。
 //  （绝不返回 204/Success/文本标准答案，否则系统判定"已联网"就会自动关掉门户弹窗。）
 void probeResponse() {
-  // 探测请求打到本板 = 客户端正在做联网检测：标记已见门户（结束播种），并学习这个探针域名
-  seedMarkVisited(web.client().remoteIP());
+  // 探测请求打到本板 = 客户端正在做联网检测：学习这个探针域名，然后直接把门户页返回。
   learnProbeHost(web.hostHeader(), web.uri());
-  // 必须用绝对 URL：相对 "/" 会让 Chrome/Windows CNA 带着探测域名 Host 重新解析，
-  // 在部分客户端上形成 302 循环 → 渲染成 HTTP 500。直接指到板子 IP 一跳到位。
-  web.sendHeader("Location", "http://192.168.4.1/", true);
-  web.sendHeader("Cache-Control", "no-store");
-  web.send(302, "text/plain", "");
+  // ★ 不再跨主机 302：Chrome 的 CNA 窗口对「探测域名 → 192.168.4.1」这种跨 host 重定向
+  //   处理有差异，实测会渲染成 HTTP ERROR 500 且看不到门户。直接 200 返回门户 HTML，
+  //   既让 CNA 直接显示登录页，又不是系统期待的标准答案 → 弹窗不会自动关闭。
+  //   handleRoot() 内部会 seedMarkVisited() 结束播种。
+  handleRoot();
 }
 
 // 设置页：改网址/模式/放行域/屏蔽域/热点名 + 扫描附近 WiFi 配网
@@ -1038,13 +1039,25 @@ void initUpstreamDns() {
   addUpstream(IPAddress(8, 8, 8, 8));
   portEXIT_CRITICAL(&dnsUpMux);
 }
-// ★ 转发 socket 只在 dnsTask（core0）内 begin 一次，绝不在 core1/事件回调里调用。
-//   历史 bug：setup 与 onStaGotIp 都跨核调 dnsOut.begin()，而 begin() 内部先 stop() 掉
-//   正在被 core0 的 dnsTask 使用的 socket → 之后 endPacket() 全部失败（日志"三路全失败"）。
-//   绑 0.0.0.0（不绑 STA IP）：参考 XDFWeb 的成熟实现，lwIP 会按目标地址自动选 STA 口出向；
-//   绑死 STA IP 在 STA 重连换 IP 后 socket 就失效，也是"先成功后全失败"的诱因之一。
+// ★ 转发 socket 只在 dnsTask（core0）内 begin/重建，绝不在 core1/事件回调里调用。
+//   历史 bug 1：setup 与 onStaGotIp 跨核调 dnsOut.begin()，begin() 内部先 stop() 掉
+//               正在被 core0 使用的 socket → 之后 endPacket() 全失败（"三路全失败"）。
+//   历史 bug 2：绑 0.0.0.0 时 AP_STA 双模的 lwIP 可能选中 AP 口（192.168.4.x 网段，
+//               无外网路由）→ sendto 报 ENETUNREACH/EHOSTUNREACH，同样三路全失败。
+//               改为绑定 STA 本地 IP，强制出向走 STA 口；STA 换 IP 时在 dnsTask 内重绑。
 void bindUpstream() {
-  dnsOut.begin(49152);   // 绑 ANY:49152；只应在 dnsTask 内调用
+  IPAddress sta = WiFi.localIP();
+  uint32_t ip = (uint32_t)sta;
+  if (ip != 0) {
+    if (dnsOut.begin(sta, 49152)) {
+      boundUpIf = ip;
+      logf("[CP] 转发 socket 已绑 STA %s:49152（强制走 STA 口）\n", sta.toString().c_str());
+      return;
+    }
+  }
+  // STA 尚未获 IP：临时绑 ANY，dnsTask 每轮检测到 IP 变化会立刻在同一核心内重绑。
+  dnsOut.begin(49152);
+  boundUpIf = 0;
 }
 void sendDnsToClient(const IPAddress& who, uint16_t port, const uint8_t* buf, int n) {
   dnsIn.beginPacket(who, port);
@@ -1101,11 +1114,12 @@ int buildCachedReply(const uint8_t* q, int qend, uint32_t ip, uint8_t* out, int 
 // DNS 任务主体：独立跑在 core 0（不再占用 loop/core1），避免 Web 服务与 DNS 抢核拖慢转发。
 // 借鉴 XDFWeb：同一次查询并发发给前 3 个上级 DNS，谁先回包用谁（消除「超时才切换」的等待）。
 void dnsTask(void* /*arg*/) {
-  // 转发 socket 只在这里（core0）begin 一次。绑 ANY 让 lwIP 按目标自动选 STA 口出向，
-  // STA 重连换 IP 也不影响；绝不在 setup/事件回调里跨核重建它。
+  // 转发 socket 只在 dnsTask（core0）内 begin/重建，setup/事件回调绝不碰它。
   bindUpstream();
-  logf("[CP] DNS 转发 socket 已在任务内启动（core0, ANY:49152）\n");
   for (;;) {
+  // STA 重连换了 IP：必须在同一核心内重绑，否则旧地址已失效、sendto 全部失败。
+  uint32_t staNow = (uint32_t)WiFi.localIP();
+  if (staNow && staNow != boundUpIf) bindUpstream();
   // 1) 上级响应：事务号高 4 位＝在途槽位，回送前还原客户端原 ID
   //    三路竞速下，同一个 proxyId 发给多个上级：第一个回的匹配成功并清槽，其余因 active=false 被丢弃。
   for (int loop = 0; loop < 12; loop++) {
@@ -1161,11 +1175,13 @@ void dnsTask(void* /*arg*/) {
       SeedClient* sc = seedFind((uint32_t)who);
       if (!sc) sc = seedEnsure((uint32_t)who);
       seeding = seedShouldHijack(sc->seeded, sc->qcount, sc->firstMs, millis(), seedWild);
-      // 与原逻辑等价：处于播种窗口 + 普通转发域名 → 劫持到门户并计数
+      // ★ 处于播种窗口 + 普通转发域名 → 真正改为本地应答（劫持到门户）并计数。
+      //   上一轮重写此处误删了 act = DNS_LOCAL，只剩计数，导致播种完全失效、热点不弹窗。
       if (seeding && act == DNS_FORWARD && !isProbeHost(host) && !isExtraProbe(host)) {
+        act = DNS_LOCAL;
         sc->qcount++;
       } else {
-        seeding = false;   // 探针/已访问/超窗：不劫持
+        seeding = false;   // 探针/已访问/超窗：不额外劫持
       }
     }
     portEXIT_CRITICAL(&seedMux);
@@ -1232,17 +1248,17 @@ void dnsTask(void* /*arg*/) {
         // 三路全失败才释放槽（单路失败无所谓，其他路可能成功回包）
         uint32_t t = millis();
         if (t - lastSendErrLog > 3000)
-          logf("[CP] !! DNS 三路上级全部发送失败 | STA状态=%d IP=%s GW=%s\n",
-               (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str());
+          logf("[CP] !! DNS 三路上级全部发送失败 | STA状态=%d IP=%s GW=%s errno=%d | 已绑=%s\n",
+               (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
+               errno, boundUpIf ? IPAddress(boundUpIf).toString().c_str() : "未绑");
         lastSendErrLog = t;
         dnsPend[slot].active = false;
         // 连续 5 次三路全失败：可能 socket/lwIP 状态异常，在本任务(core0)内重建转发 socket。
         // 这是唯一允许重建的位置——同核心内 stop/begin 不会打断正在使用的 dnsTask。
         if (++dnsFailStreak >= 5) {
           dnsFailStreak = 0;
-          dnsOut.stop();
-          bool reOk = dnsOut.begin(49152);
-          logf("[CP] DNS 转发 socket 在本任务内重建：%s\n", reOk ? "成功" : "失败");
+          boundUpIf = 0;      // 强制 bindUpstream() 重新 stop/begin（同核心内，安全）
+          bindUpstream();
         }
       }
     }
@@ -1590,13 +1606,10 @@ void setup() {
     delay(300); ESP.restart();
   });
   web.onNotFound([]() {
-    // 无论是否放行，未知路径（含系统的联网探测）一律 302 到门户，保持"有门户"状态、弹窗不自动关。
-    // 放行状态只影响 DNS 转发（正常上网），不影响这里对探测的应答。
-    // 绝对 URL：避免 CNA 用探测域名 Host 再解析 "/" 造成循环/500。
-    seedMarkVisited(web.client().remoteIP());
-    web.sendHeader("Location", "http://192.168.4.1/", true);
-    web.sendHeader("Cache-Control", "no-store");
-    web.send(302, "text/plain", "");
+    // 未知路径（含厂商私有探测端点）直接返回门户页，不再跨主机 302 —— 与 probeResponse 同理，
+    // 避免 Chrome CNA 把跨 host 重定向渲染成 HTTP 500。放行状态只影响 DNS/NAPT，不影响这里。
+    learnProbeHost(web.hostHeader(), web.uri());
+    handleRoot();
   });
 
   web.begin();
