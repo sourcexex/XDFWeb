@@ -135,7 +135,11 @@ struct SeedClient {
 };
 SeedClient seedClients[SEED_CLIENT_MAX];
 // 运行时学习到的额外探针域名（逗号分隔，如设备访问 /generate_204 时记下其 Host）
-String extraProbeHosts;
+// ★ 固定缓冲 + 纯 C 字符串操作：seedMux 是自旋锁临界区，里面绝不能做 String 堆分配
+//   （substring / += 都会 malloc）。core0 dnsTask 与 core1 WebServer 都会进这把锁，
+//   临界区内 malloc 会与 lwIP/WebServer 的堆锁形成锁顺序反转 → 死锁 → 门户页加载不出来。
+#define EXTRA_PROBE_CAP 256
+char extraProbeHosts[EXTRA_PROBE_CAP] = "";
 bool seedWild = false;    // 串口/调试：强制全劫持
 // ★ 播种状态跨核共享：dnsTask(core0) 读写 seedClients/extraProbeHosts，Web 回调(core1) 也写。
 //   不加保护会堆损坏（String 并发写）→ WebServer 返回 500 / 系统卡死。用独立临界区。
@@ -171,17 +175,26 @@ void seedMarkVisited(const IPAddress& ip) {
   if (c) c->seeded = true;
   portEXIT_CRITICAL(&seedMux);
 }
-// 判断域名是否额外探针（学习到的），逗号分隔匹配基础域/子域
+// 判断域名是否额外探针（学习到的），逗号分隔匹配基础域/子域。
+// ★ 纯 C 实现，零堆分配：可能被在 seedMux 临界区内调用，绝不能 new/malloc。
 bool isExtraProbe(const String& host) {
-  if (!extraProbeHosts.length()) return false;
-  int start = 0;
-  while (start < (int)extraProbeHosts.length()) {
-    int comma = extraProbeHosts.indexOf(',', start);
-    String one = (comma < 0) ? extraProbeHosts.substring(start) : extraProbeHosts.substring(start, comma);
-    one.trim();
-    if (one.length() && (host == one || host.endsWith(String(".") + one))) return true;
-    if (comma < 0) break;
-    start = comma + 1;
+  const char* h = host.c_str();
+  int hl = (int)strlen(h);
+  const char* p = extraProbeHosts;
+  while (*p) {
+    const char* comma = strchr(p, ',');
+    int len = comma ? (int)(comma - p) : (int)strlen(p);
+    // 去首尾空格
+    while (len > 0 && *p == ' ') { p++; len--; }
+    while (len > 0 && p[len - 1] == ' ') len--;
+    if (len > 0 && len <= hl) {
+      // 精确匹配：host == one
+      if (len == hl && strncmp(h, p, len) == 0) return true;
+      // 子域匹配：host 以 "." + one 结尾（如 sub.connect.rom.miui.com 命中 connect.rom.miui.com）
+      if (hl > len && h[hl - len - 1] == '.' && strncmp(h + (hl - len), p, len) == 0) return true;
+    }
+    if (!comma) break;
+    p = comma + 1;
   }
   return false;
 }
@@ -201,14 +214,21 @@ void learnProbeHost(const String& hostIn, const String& uri) {
   int colon = h.indexOf(':'); if (colon >= 0) h = h.substring(0, colon);
   if (!h.length() || h.length() > 96) return;
   bool learned = false;
+  const char* add = h.c_str();
+  int addLen = (int)strlen(add);
   portENTER_CRITICAL(&seedMux);
   if (!isExtraProbe(h) && !isProbeHost(h)) {
-    if (extraProbeHosts.length()) extraProbeHosts += ",";
-    extraProbeHosts += h;
-    learned = true;
+    size_t used = strlen(extraProbeHosts);
+    size_t need = used + (used ? 1u : 0u) + (size_t)addLen;
+    if (need < EXTRA_PROBE_CAP) {           // 留 1 字节给结尾 '\0'
+      if (used) extraProbeHosts[used++] = ',';
+      memcpy(extraProbeHosts + used, add, addLen);
+      extraProbeHosts[used + addLen] = '\0';
+      learned = true;
+    }
   }
   portEXIT_CRITICAL(&seedMux);
-  if (learned) logf("[CP] 学到探针域名：%s\n", h.c_str());
+  if (learned) logf("[CP] 学到探针域名：%s\n", add);
 }
 
 // 查缓存：命中且未过期返回 true，ip 为 a.b.c.d 顺序的整数
@@ -1441,14 +1461,14 @@ void runCommand(String line) {
     portENTER_CRITICAL(&seedMux); seedWild = false; seedResetAll(); portEXIT_CRITICAL(&seedMux);
     logf("[CFG] 播种：恢复默认（仅新客户端前 %d 条查询劫持）\n", SEED_MAX_Q);
   } else if (line == "SEED?") {
-    int act = 0; String learned;
+    int act = 0; char learned[EXTRA_PROBE_CAP] = "";
     portENTER_CRITICAL(&seedMux);
     for (int i = 0; i < SEED_CLIENT_MAX; i++) if (seedClients[i].used) act++;
-    learned = extraProbeHosts;
+    strncpy(learned, extraProbeHosts, sizeof(learned) - 1);
     bool wildNow = seedWild;
     portEXIT_CRITICAL(&seedMux);
     logf("[CFG] 播种客户端 %d 台 | 强制全劫持=%s | 学到的探针=%s\n", act,
-         wildNow ? "开" : "关", learned.length() ? learned.c_str() : "(无)");
+         wildNow ? "开" : "关", learned[0] ? learned : "(无)");
   } else if (line == "RESET") {
     clearConfig(); logf("[CFG] OK 已恢复出厂默认\n");
   } else if (line == "REBOOT") {
