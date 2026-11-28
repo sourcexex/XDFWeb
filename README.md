@@ -1,4 +1,4 @@
-# XDFWeb — ESP32 强制门户网关
+# XDFWeb — ESP32 / ESP32-S3 强制门户网关
 
 让一台受限的 Android 学习机连上 ESP32 的热点后，由系统自己弹出"登录网络"页面，
 并借这个 WebView 访问任意网页；流量通过 APSTA + NAPT 转发到上游 WiFi。
@@ -46,8 +46,12 @@
 | 风险 | 处理 |
 |---|---|
 | 上游局域网访问本机 53/80，被当成公共 DNS/HTTP 服务 | 只接受**本热点网段**的客户端，其余 403 / 丢弃 |
-| 任意网页 CSRF 触发恢复出厂 | 改状态的接口全部 **POST + CSRF token** |
-| SSID 里塞 `<script>` 造成 XSS | 前端统一 `esc()`，后端不把用户数据拼进 HTML |
+| 任意网页 CSRF 触发恢复出厂 | 改状态的接口全部 **POST + CSRF token**（`/api/scan`、`/speed` 也需 token） |
+| DNS rebinding 后同源读 token / 改配置 | `/api/*` 额外校验 `Host` 必须是网关 IP |
+| 伪造 DNS 应答污染缓存 | 只接受本次查询发往的上游 IP；校验应答 QNAME；随机事务 ID；缓存键用查询名 |
+| 恶意 Host 把任意域名学进劫持列表 | 只学习近期确实被本机劫持过的域名 |
+| SSID / 快捷入口里塞 `<script>` 造成 XSS | 前端统一 `esc()` / `textContent`，后端不把用户数据拼进 HTML |
+| 超大 Host/URI 撑爆日志堆 | HTTP 日志按 64/96 字节截断 |
 | 开放解析器被放大攻击 | DNS 不响应非本网段来源；不实现递归放大 |
 | 明文下发上游密码 | 只在本热点内传输，属于可接受范围；不要用默认密码长期运行 |
 
@@ -63,7 +67,6 @@
 | `/about` | **关于**：这是什么、怎么做的、已知限制、作者信息（点头像旁的"邮件"弹窗复制地址） |
 | `/settings` | **设置**：分「基础」（上游 WiFi + 本机热点密码 + 快捷访问）和「高级」（系统 / DNS / 调试 / 恢复出厂）两栏 |
 | `/diag` | 设备能力（编解码/DRM）+ 测速 + DNS 自检 |
-| `/saved` | 保存后的提示页 |
 
 界面：**默认浅色**，右下角圆钮（或设置 → 基础 → 外观）可切深色，选择记在 localStorage；标题前一个**空心圆点**表示连接状态
 （绿色 = 已连接，红色 = 断开）；卡片式布局、等宽数字、无明显 logo。
@@ -75,8 +78,8 @@
 
 ```cpp
 static const ShortcutDef ENTRIES[] = {
-    {"哔哩哔哩", "https://m.bilibili.com/", true},   // true  = 内置，首页「常用」，用户改不了
-    // {"维基百科", "https://zh.wikipedia.org/", false}, // false = 「我的」的出厂默认，可改
+    {"Solution 论坛", "https://solution.sourcex.dpdns.org/", true}, // true  = 内置，首页「常用」，用户改不了
+    {"哔哩哔哩", "https://m.bilibili.com/", false},                  // false = 「我的」的出厂默认，可改
 };
 ```
 
@@ -101,12 +104,12 @@ var SEARCH='https://cn.bing.com/search?q=';
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/state` | 全部状态（JSON） |
+| GET | `/api/state` | 全部状态（JSON）；`heap` 为字节，另有 `heap_kb` / `min_heap_kb` |
 | GET / POST | `/api/shortcuts` | 读取 / 保存快捷入口（保存需 token） |
 | GET | `/api/token` | 取 CSRF token |
-| POST | `/api/scan` | 启动一次异步扫描，立即返回 running |
+| POST | `/api/scan` | 启动一次异步扫描，立即返回 running（需 token） |
 | GET | `/api/scan/result` | 轮询扫描结果：`state` = running / done / failed |
-| POST | `/api/upstream` | 保存上游（需 token） |
+| POST | `/api/upstream` | 保存上游（需 token；缺省 `extra` 时保留已学习域名） |
 | POST | `/api/apppass` | 修改本机热点密码（需 token） |
 | POST | `/api/factory` | 恢复出厂（需 token） |
 | POST | `/api/debug` | 全局劫持 / 40MHz 开关（需 token） |
@@ -114,22 +117,47 @@ var SEARCH='https://cn.bing.com/search?q=';
 | GET | `/api/selftest/result` | 自检结果，`state`: 0 未开始 / 1 进行中 / 2 成功 / 3 失败 |
 | GET | `/api/log/dns` | DNS 查询日志，`[H]` 表示被劫持 |
 | GET | `/api/log/http` | 打到网关的 HTTP 请求 |
-| GET | `/speed?kb=2048` | 分块流式下载，测速用 |
+| GET | `/speed?kb=2048&t=<token>` | 分块流式下载，测速用（需 token） |
 
 ## 6. 烧写与首次配置
 
+支持两块开发板，PlatformIO 环境名不同：
+
+| 环境 | 开发板 | Flash | 分区表 |
+|---|---|---|---|
+| `esp32dev` | 经典 ESP32 Dev Module | 4MB | `default.csv`，app 1.31MB |
+| `esp32s3` | ESP32-S3-DevKitC-1-N8 | 8MB | `default_8MB.csv`，app 3.3MB |
+
+> 其他 S3 模组（N16R8、4MB flash 等）需要按实际 flash 修改 `board_build.flash_size`
+> 和 `board_build.partitions`，否则 8MB 分区表可能烧不进去。
+
 ```bash
-pio run -t upload
+# 经典 ESP32
+pio run -e esp32dev -t upload
+
+# ESP32-S3
+pio run -e esp32s3 -t upload
+
+# 不指定 -e 时会编译两个目标
+pio run
+
 pio device monitor -b 115200
 ```
 
-串口应出现：
+S3 默认按 UART 口输出日志；如果只接 S3 的 **Native USB** 口，把
+[platformio.ini](platformio.ini) 里 `-DARDUINO_USB_CDC_ON_BOOT=1` 的注释取消后重新编译。
+两块板的 BOOT 键默认都是 **GPIO0**，可在 [config.h](src/config.h) 的 `XDF_BOOT_PIN` 改。
+
+串口应出现（约）：
 
 ```
-== XDFWeb 0.4.0 ==
-[NET] STA up: ip=... gw=... dns=...
-[NET] NAPT: 0 (ESP_OK)      # 不是 0 就是 NAPT 没开起来
-[WEB] :80 up, token=xxxxxxxx
+================== XDF Web ==================
+ 固件    : 0.8.0   编译 ...
+ 芯片    : ESP32-S3 rev0  2 核 @240MHz
+ flash   : 8192 KB   堆: ...
+ 上次复位: POWERON（正常上电）
+============================================
+[   12345] I sys  热点=XDF-Web-XXXX 密码长度=9 门户=http://192.168.4.1/ 堆=...
 ```
 
 1. 无配置时是**配置模式**（DNS 全劫持）。连上热点后系统弹门户，会自动进**欢迎页**：
@@ -139,7 +167,7 @@ pio device monitor -b 115200
 3. 唯一会重启的情况：上游网段和热点网段撞车（都是 192.168.4.x），需要重新规划 AP 地址。
 4. 配错了：长按 BOOT 键 5 秒恢复出厂。
 
-> ESP32 只支持 2.4GHz。上游是 5GHz-only 时得先开 2.4G 或手机热点。
+> ESP32 / ESP32-S3 都只支持 2.4GHz。上游是 5GHz-only 时得先开 2.4G 或手机热点。
 
 ## 7. 排障
 
@@ -165,12 +193,15 @@ pio device monitor -b 115200
 **扫描不到 WiFi**
 
 - 扫描要切信道，热点会短暂中断 3-5 秒，属正常现象
-- 驱动返回 -1（上一轮没结束）或 -2（失败）时会自动重试 3 次；仍失败就再点一次「扫描」
+- 前端会轮询约 16 秒；服务端 15 秒无结果会判失败，再点一次「扫描」即可
+- 扫描按钮在扫描期间会禁用，避免并发起多轮扫描
 - 隐藏网络（没有名字）不会显示，直接手动输入 SSID 即可
 **视频卡**
 AP 与 STA 共用一个射频，同屏不要挂多台设备跑视频。
 
 ## 8. 实测记录
+
+> 以下为经典 ESP32 的实测；ESP32-S3 目前只验证了编译/分区，尚未做真机吞吐与兼容性测试。
 
 **2026-11-21 ｜ XP11G-G（Android 10 / WebView 97）＋ 经典 ESP32，上游 LEI**
 
@@ -196,21 +227,64 @@ NAPT 转发，TCP 窗口是端到端的，不受这个限制。
 
 - 与学习机的兼容性依赖「系统会弹门户」这一前提；ROM 关掉 `CaptivePortalLogin` 就没辙。
 - 只支持 2.4GHz。
+- ESP32-S3 目前只完成编译/分区验证，NAPT、门户与吞吐需要真机回归。
 - `/api/scan` 扫描时会短暂影响热点。
+- 没有 TCP DNS 监听：上游返回 TC=1 的大响应只能截断转发，客户端走 TCP 53 会失败。
+- 切到一个错误的上游密码后不会自动回退到旧凭据；需要重新进设置修改。
 - DRM 内容（会员高清）在设备层面就播不了，改网络无效。
 - 没有 OTA、没有客户端数量限制、没有单元测试。
 
-## 10. 0.4.0 做了什么
+## 10. 0.8.0 做了什么
 
-- 拆成 7 个模块，`main.cpp` 从 950 行降到 80 行。
-- 修：DNS 转发串行导致整站解析失败（改为 pending 表 + 独立事务 id）。
-- 修：重启/重连用 `millis() >` 比较，49 天回绕后会失效（改为有符号差）。
-- 修：`/reset`、`/mode` 是 GET，任意网页都能 CSRF 触发（改为 POST + token）。
-- 修：上游局域网可访问 53/80（改为只服务热点网段）。
-- 修：DNS 自检阻塞 loop 十几秒（改为 lwIP 异步解析 + 轮询）。
-- 修：`/api/state` 用固定 560 字节缓冲，长域名会截断出非法 JSON（放宽并校验长度）。
-- 修：测速显示 `0 KB/s`（单位换算错误）。
-- 新增：客户端播种、探针域名自动学习、请求日志、浅色模式、基础/高级分页。
+### 修 bug
+
+- **后台重连成功不收敛**：首次连接超时后，loop 里的重连只把 `staConnected` 置真，
+  没有退出配置模式/关闭全局劫持/重新启用 NAPT。现在统一走 `finishUpstream()`。
+- **NAPT 失效不重试**：NAPT 可能在 AP/STA 重启后失效；改为幂等 `ensureNapt()`，
+  失败后每 15 秒重试；AP 重启后也会重新启用。
+- **softAP 启动失败后 IP 变 0.0.0.0**：不再无条件写回 `softAPIP()`，
+  拿不到有效地址时保留配置地址。
+- **DNS 缓存污染**：应答必须来自本次查询的上游 IP、QNAME 必须匹配；
+  事务 ID 随机化；缓存键用查询名而不是应答名；TTL 按记录值夹在 5–300 秒。
+- **DNS 并发**：`cfgExtra` 加锁（DNS 读 / HTTP 写）；DNS 日志加锁；
+  播种表与自检状态用临界区；自检加序号，旧应答不会覆盖新结果。
+- **响应缓冲/解析**：DNS 名缓冲扩到 256 字节、报文缓冲扩到 2048 字节；
+  解析失败（长域名/非 IN/QDCOUNT≠1）也原样转发，不再直接丢包。
+- **探针域名投毒**：只学习近期真的被本机劫持过的 Host；Host/URI 做归一化与长度限制。
+- **HTTP 日志堆耗尽**：Host 截到 64 字节、URI 截到 96 字节。
+- **NVS 半写**：上游 ssid/pass/extra 合并成一条 blob 一次写入；写失败不再改内存，
+  加载时校验旧值并自动迁移旧键；AP 密码/快捷入口写失败会返回错误。
+- **快捷入口**：UTF-8 安全截断（中文名不再被切坏）；超过 8 条/非法 URL 直接报错；
+  缺少 `sc` 参数返回 400；名称上限 16→32 字节。
+- **欢迎页清空已学习域名**：`/api/upstream` 缺省 `extra` 时保留旧值。
+- **热点密码改完立刻踢客户端**：延迟 600ms 再下发 AP 配置，HTTP 响应先发出去。
+- **`/api/state` 截断**：改用 String 拼接，不再依赖固定 760 字节缓冲。
+- **`/speed` 客户端断连后卡死**：循环检查连接状态并让出 CPU。
+- **DNS rebinding**：`/api/*` 校验 Host 必须是网关 IP；`/speed` 也要求 token。
+
+### UI
+
+- 设置页 heap 单位错误（字节显示成 KB）→ 服务端补 `heap_kb` / `min_heap_kb`，显示“208 KB（最低 193 KB）”。
+- 扫描超时从 10s 提到 16s，超时不再误报“没扫到信号”；扫描按钮防连点。
+- 自检/保存/调试/恢复出厂全部补 `.catch` 与可见错误文案；调试反馈改用独立 `#dbgmsg`。
+- 长 SSID/URL 在 320px 下不再横向溢出；快捷入口在窄屏改为名称/链接分行。
+- 补 `aria-live` / `role=status|alert|tab|tabpanel` / `aria-pressed`、键盘可操作扫描项、
+  模态框焦点管理、`:focus-visible`、`color-scheme`、安全区、减少动画偏好。
+- 默认浅色 + 深色切换；深色下原生控件、placeholder、警告色对比度修正。
+- 删除无人使用的 `/saved` 页。
+
+### 结构
+
+- `util.h` 增加域名归一化、父域匹配、UTF-8 安全截断等纯函数。
+- DNS 的 `Pend`/`DnsTargets`/缓存/日志职责更集中；HTTP 层统一 `guard()` 负责网段 + Host 校验。
+
+### 硬件
+
+- 新增 `[env:esp32s3]`：ESP32-S3-DevKitC-1-N8，8MB flash，`default_8MB.csv`（app 3.3MB）；
+  与 `esp32dev` 并存，`pio run` 不指定环境时编译两者。
+- BOOT 键改为 `XDF_BOOT_PIN`，两块板默认 GPIO0。
+- S3 默认 UART 日志；只接 Native USB 时取消 `-DARDUINO_USB_CDC_ON_BOOT=1` 注释。
+- 构建实测：S3 Flash 29.5%（986,336 B / 3,342,336 B），RAM 22.1%（72,376 B）。
 
 ## 11. 性能
 
@@ -261,7 +335,7 @@ NAPT 转发，TCP 窗口是端到端的，不受这个限制。
 
 ```
 ================== XDF Web ==================
- 固件    : 0.7.0   编译 Nov 21 2026 21:40:00
+ 固件    : 0.8.0   编译 Nov 27 2026 21:10:00
  芯片    : ESP32-D0WD-V3 rev3  2 核 @240MHz
  flash   : 4096 KB   堆: 320 KB
  上次复位: PANIC（固件崩溃！）

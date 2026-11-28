@@ -25,6 +25,9 @@ namespace dns {
 void     start();
 DnsStats stats();
 
+/* 上游切换/断开时清空应答缓存：旧 A 记录会指向已经不可达的地址 */
+void     cacheClear();
+
 /* 客户端断开时清空播种状态，重新连入才会重新弹门户 */
 void     clientsReset();
 

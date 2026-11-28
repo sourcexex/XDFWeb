@@ -45,7 +45,7 @@ static void heartbeat() {
 
 /* BOOT 键长按 5 秒恢复出厂 */
 static void factoryButton() {
-  if (digitalRead(0) == LOW) {
+  if (digitalRead(XDF_BOOT_PIN) == LOW) {
     if (lowSince == 0) {
       lowSince = millis();
     } else if (elapsed(lowSince, 5000)) {
@@ -65,7 +65,7 @@ void setup() {
   logBanner();
 
   g_rt.bootMs = millis();
-  pinMode(0, INPUT_PULLUP);
+  pinMode(XDF_BOOT_PIN, INPUT_PULLUP);
 
   store::begin();
   store::load();

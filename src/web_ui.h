@@ -8,4 +8,3 @@ extern const char PAGE_WELCOME[];
 extern const char PAGE_ABOUT[];
 extern const char PAGE_SETTINGS[];
 extern const char PAGE_DIAG[];
-extern const char PAGE_SAVED[];

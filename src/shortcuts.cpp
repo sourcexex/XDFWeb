@@ -20,12 +20,12 @@ struct ShortcutDef {
 };
 
 static const ShortcutDef ENTRIES[] = {
-    {"Solution 论坛",   "https://solution.sourcex.dpdns.org/",      false},
-    {"XdFopt 论坛",     "https://xdf.yuelunovo.dpdns.org/",         false},
-    {"XDF虚拟号列表",   "https://sourcexex.github.io/XDFVAScanner/", false},
-    {"哔哩哔哩",        "https://m.bilibili.com/",                  true},
-    {"必应",            "https://cn.bing.com/",                     true},
-    {"DeepSeek",        "https://www.deepseek.com/",                true},
+    {"Solution 论坛",   "https://solution.sourcex.dpdns.org/",      true},
+    {"XdFopt 论坛",     "https://xdf.yuelunovo.dpdns.org/",         true},
+    {"XDF虚拟号列表",   "https://sourcexex.github.io/XDFVAScanner/", true},
+    {"哔哩哔哩",        "https://m.bilibili.com/",                  false},
+    {"必应",            "https://cn.bing.com/",                     false},
+    {"DeepSeek",        "https://www.deepseek.com/",                false},
 
     /* 想让「我的」一栏出厂就带几条，把最后一位写成 false：
      * {"维基百科", "https://zh.wikipedia.org/", false},

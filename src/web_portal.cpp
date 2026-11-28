@@ -76,20 +76,54 @@ static bool guard() {
     return false;
   }
   server.client().setNoDelay(true);   // 门户页都是小包，别让 Nagle 攒
+
+  /* 统一安全头；这些页面由本机提供，不允许被外部站点嵌套/嗅探 */
+  server.sendHeader("X-Content-Type-Options", "nosniff");
+  server.sendHeader("Referrer-Policy", "no-referrer");
+  server.sendHeader("X-Frame-Options", "SAMEORIGIN");
+
+  /*
+   * DNS rebinding 防护：API 必须用网关 IP 访问。
+   * 否则恶意域名可以先解析到公网、再 rebinding 到网关，同源读取 /api/token 后改配置。
+   */
+  if (server.uri().startsWith("/api/")) {
+    String host = server.hostHeader();
+    int colon = host.indexOf(':');
+    if (colon >= 0) host = host.substring(0, colon);
+    while (host.length() && host[host.length() - 1] == '.') {
+      host = host.substring(0, host.length() - 1);
+    }
+    IPAddress ip = g_rt.apIp;
+    if (ip == IPAddress(0, 0, 0, 0)) ip = IPAddress(192, 168, 4, 1);
+    if (host.length() && host != ip.toString()) {
+      LOGW("web", "拒绝 Host=%s 的 API 访问", host.c_str());
+      server.send(403, "application/json", "{\"ok\":0,\"err\":\"host\"}");
+      return false;
+    }
+  }
+
   return true;
 }
 
 static bool tokenOk() {
   if (!server.hasArg("t")) return false;
   String t = server.arg("t");
-  return strtoul(t.c_str(), nullptr, 16) == s_token;
+  if (t.length() == 0 || t.length() > 16) return false;
+
+  char *end = nullptr;
+  unsigned long v = strtoul(t.c_str(), &end, 16);
+  return end != nullptr && *end == 0 && v == (unsigned long)s_token;
 }
 
 static void denyToken() {
   server.send(403, "application/json", "{\"ok\":0,\"err\":\"token\"}");
 }
 
-static void logHttp(const String &host, const String &uri) {
+static void logHttp(String host, String uri) {
+  /* 未鉴权的 404 可以带 4KB Host / 2KB URI，不截断会长期吃掉上百 KB 堆 */
+  if (host.length() > 64) host = host.substring(0, 64);
+  if (uri.length() > 96) uri = uri.substring(0, 96);
+
   String e;
   e.reserve(host.length() + uri.length() + 12);
   e += (millis() / 1000UL);
@@ -123,11 +157,12 @@ static void sendLogPage(const char *title, const String &text) {
   String h;
   h.reserve(text.length() + 400);
   h += F("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
-  h += F("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+  h += F("<meta name=\"theme-color\" content=\"#f6f8fa\">");
+  h += F("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">");
   h += F("<link rel=\"stylesheet\" href=\"/style.css\">");
   h += F("<script src=\"/theme.js\"></script><title>");
   h += title;
-  h += F("</title></head><body><div class=\"wrap\"><header><span class=\"logo\"></span><h1>");
+  h += F("</title></head><body><div class=\"wrap\" role=\"main\"><header><h1>");
   h += title;
   h += F("</h1></header><div class=\"panel\"><div class=\"bd\"><pre>");
   h += htmlEsc(text);
@@ -178,15 +213,10 @@ static void handleAbout() {
   server.send_P(200, "text/html; charset=utf-8", PAGE_ABOUT);
 }
 
-static void handleSaved() {
-  if (!guard()) return;
-  server.sendHeader("Cache-Control", "no-store");
-  server.send_P(200, "text/html; charset=utf-8", PAGE_SAVED);
-}
-
 static void handleCss() {
   if (!guard()) return;
-  server.sendHeader("Cache-Control", "public, max-age=3600");
+  /* 升级固件后样式/脚本 URL 不变；缓存 5 分钟，避免用户长期看到旧界面 */
+  server.sendHeader("Cache-Control", "public, max-age=300");
   server.send_P(200, "text/css; charset=utf-8", XDF_CSS);
 }
 
@@ -200,41 +230,84 @@ static void handleLogo() {
 /* 主题脚本：所有页面共用，含默认浅色的初始化 */
 static void handleThemeJs() {
   if (!guard()) return;
-  server.sendHeader("Cache-Control", "public, max-age=86400");
+  server.sendHeader("Cache-Control", "public, max-age=300");
   server.send_P(200, "application/javascript; charset=utf-8", THEME_JS);
 }
 
 /* ---------------- JSON 接口 ---------------- */
 
+/*
+ * 用 String 拼 JSON，不用固定 snprintf 缓冲：
+ * SSID / 额外域名最长可达 32 / 192 字节，转义后可能膨胀，固定缓冲会截断成非法 JSON。
+ */
 static void handleState() {
   if (!guard()) return;
 
   DnsStats ds = dns::stats();
-  char buf[760];
-  snprintf(buf, sizeof(buf),
-           "{\"sta\":%s,\"cfg\":%s,\"ssid\":\"%s\",\"rssi\":%d,\"ap_ip\":\"%s\","
-           "\"ap_ssid\":\"%s\",\"sta_ip\":\"%s\",\"up_dns\":\"%s\",\"clients\":%d,\"uptime_min\":%lu,"
-           "\"heap\":%u,\"wild\":%s,\"ht40\":%s,\"ver\":\"%s\",\"extra\":\"%s\","
-           "\"dns\":{\"hij\":%lu,\"fwd\":%lu,\"ans\":%lu,\"tmo\":%lu,\"cac\":%lu}}",
-           g_rt.staConnected ? "true" : "false",
-           g_rt.configMode ? "false" : "true",
-           jsonEsc(g_rt.cfgSsid).c_str(),
-           g_rt.staConnected ? WiFi.RSSI() : 0,
-           g_rt.apIp.toString().c_str(),
-           jsonEsc(g_rt.apSsid).c_str(),
-           g_rt.staConnected ? WiFi.localIP().toString().c_str() : "-",
-           g_rt.staConnected ? WiFi.dnsIP(0).toString().c_str() : "-",
-           WiFi.softAPgetStationNum(),
-           (unsigned long)((millis() - g_rt.bootMs) / 60000UL),
-           (unsigned)ESP.getFreeHeap(),
-           g_rt.wildMode ? "true" : "false",
-           g_rt.ht40 ? "true" : "false",
-           XDF_VERSION,
-           jsonEsc(g_rt.cfgExtra).c_str(),
-           (unsigned long)ds.hijack, (unsigned long)ds.forward,
-           (unsigned long)ds.answered, (unsigned long)ds.timeout,
-           (unsigned long)ds.cached);
-  server.send(200, "application/json", buf);
+
+  String extra;
+  if (cfgLock(50)) {
+    extra = g_rt.cfgExtra;
+    cfgUnlock();
+  }
+
+  bool sta = g_rt.staConnected;
+  unsigned long uptimeS = (millis() - g_rt.bootMs) / 1000UL;
+
+  String j;
+  j.reserve(900);
+  j += F("{\"sta\":");
+  j += sta ? F("true") : F("false");
+  j += F(",\"cfg\":");
+  j += g_rt.configMode ? F("false") : F("true");
+  j += F(",\"ssid\":\"");
+  j += jsonEsc(g_rt.cfgSsid);
+  j += F("\",\"rssi\":");
+  j += sta ? WiFi.RSSI() : 0;
+  j += F(",\"ap_ip\":\"");
+  j += g_rt.apIp.toString();
+  j += F("\",\"ap_ssid\":\"");
+  j += jsonEsc(g_rt.apSsid);
+  j += F("\",\"sta_ip\":\"");
+  j += sta ? WiFi.localIP().toString() : String("-");
+  j += F("\",\"up_dns\":\"");
+  j += sta ? WiFi.dnsIP(0).toString() : String("-");
+  j += F("\",\"clients\":");
+  j += WiFi.softAPgetStationNum();
+  j += F(",\"uptime_s\":");
+  j += uptimeS;
+  j += F(",\"uptime_min\":");
+  j += uptimeS / 60UL;
+  j += F(",\"heap\":");
+  j += (unsigned)ESP.getFreeHeap();
+  j += F(",\"heap_kb\":");
+  j += (unsigned)(ESP.getFreeHeap() / 1024);
+  j += F(",\"min_heap\":");
+  j += (unsigned)ESP.getMinFreeHeap();
+  j += F(",\"min_heap_kb\":");
+  j += (unsigned)(ESP.getMinFreeHeap() / 1024);
+  j += F(",\"wild\":");
+  j += g_rt.wildMode ? F("true") : F("false");
+  j += F(",\"ht40\":");
+  j += g_rt.ht40 ? F("true") : F("false");
+  j += F(",\"ver\":\"");
+  j += XDF_VERSION;
+  j += F("\",\"extra\":\"");
+  j += jsonEsc(extra);
+  j += F("\",\"dns\":{\"hij\":");
+  j += (unsigned long)ds.hijack;
+  j += F(",\"fwd\":");
+  j += (unsigned long)ds.forward;
+  j += F(",\"ans\":");
+  j += (unsigned long)ds.answered;
+  j += F(",\"tmo\":");
+  j += (unsigned long)ds.timeout;
+  j += F(",\"cac\":");
+  j += (unsigned long)ds.cached;
+  j += F("}}");
+
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
 }
 
 static void handleToken() {
@@ -347,6 +420,7 @@ static void scanTick() {
 
 static void handleScan() {
   if (!guard()) return;
+  if (!tokenOk()) { denyToken(); return; }
 
   if (scanState == SCAN_RUNNING) {
     server.send(200, "application/json", "{\"ok\":1,\"state\":\"running\"}");
@@ -401,8 +475,33 @@ static void handleUpstream() {
   if (!guard()) return;
   if (!tokenOk()) { denyToken(); return; }
 
+  /*
+   * 欢迎页只提交 ssid/pass，不带 extra。
+   * 老实现会把缺失的 extra 当成空串，从而把之前自动学习到的探针域名全部清掉；
+   * 现在只有显式提交 extra 才覆盖，未提交则保留。
+   */
+  /* 先做长度上限，避免超大 POST 参数把 String/堆拖垮 */
+  if (server.arg("ssid").length() > XDF_SSID_MAX + 1 ||
+      server.arg("pass").length() > 128 ||
+      (server.hasArg("extra") && server.arg("extra").length() > 1024)) {
+    server.send(400, "application/json", "{\"ok\":0,\"err\":\"参数过长\"}");
+    return;
+  }
+
+  String extra;
+  if (server.hasArg("extra")) {
+    extra = server.arg("extra");
+  } else {
+    if (!cfgLock(200)) {
+      server.send(503, "application/json", "{\"ok\":0,\"err\":\"配置忙，请重试\"}");
+      return;
+    }
+    extra = g_rt.cfgExtra;
+    cfgUnlock();
+  }
+
   /* 保存后不重启：运行时切上游，失败能立刻反馈 */
-  if (!store::saveUpstream(server.arg("ssid"), server.arg("pass"), server.arg("extra"))) {
+  if (!store::saveUpstream(server.arg("ssid"), server.arg("pass"), extra)) {
     LOGW("web", "保存上游被拒：SSID/密码长度不合法");
     server.send(400, "application/json", "{\"ok\":0,\"err\":\"参数不合法\"}");
     return;
@@ -417,6 +516,11 @@ static void handleApPass() {
   if (!guard()) return;
   if (!tokenOk()) { denyToken(); return; }
 
+  if (server.arg("pass").length() > 128) {
+    server.send(400, "application/json", "{\"ok\":0,\"err\":\"参数过长\"}");
+    return;
+  }
+
   if (!store::saveApPass(server.arg("pass"))) {
     server.send(400, "application/json",
                 "{\"ok\":0,\"err\":\"密码需要 8-63 位可打印字符\"}");
@@ -424,8 +528,9 @@ static void handleApPass() {
     return;
   }
   server.send(200, "application/json", "{\"ok\":1}");
-  LOGI("web", "热点密码已更新");
-  gw::reapplyAp();
+  LOGI("web", "热点密码已更新，稍后重新下发 AP 配置");
+  /* 直接改会立刻踢掉客户端，HTTP 响应可能还没发完；给 600ms 落盘/发送窗口 */
+  gw::reapplyApSoon(600);
 }
 
 static void handleFactory() {
@@ -434,8 +539,9 @@ static void handleFactory() {
 
   LOGW("web", "收到恢复出厂请求");
   store::clear();
+  dns::cacheClear();
   server.send(200, "application/json", "{\"ok\":1}");
-  rebootSoon(600);
+  rebootSoon(800);
 }
 
 static void handleDebug() {
@@ -471,6 +577,11 @@ static void handleSelfTestStart() {
   if (!guard()) return;
   if (!tokenOk()) { denyToken(); return; }
 
+  if (server.hasArg("host") && server.arg("host").length() > 256) {
+    server.send(400, "application/json", "{\"ok\":0,\"err\":\"host 过长\"}");
+    return;
+  }
+
   dns::selfTestStart(server.hasArg("host") ? server.arg("host") : String("www.baidu.com"));
   LOGI("web", "收到 DNS 自检请求");
   server.send(200, "application/json", "{\"ok\":1}");
@@ -492,10 +603,19 @@ static void handleShortcutsSave() {
   if (!guard()) return;
   if (!tokenOk()) { denyToken(); return; }
 
+  if (!server.hasArg("sc")) {
+    server.send(400, "application/json", "{\"ok\":0,\"err\":\"缺少 sc 参数\"}");
+    return;
+  }
+  if (server.arg("sc").length() > 4096) {
+    server.send(413, "application/json", "{\"ok\":0,\"err\":\"内容过长\"}");
+    return;
+  }
+
   if (!store::saveShortcuts(server.arg("sc"))) {
-    LOGW("web", "保存快捷入口被拒：有条目不是 http(s) 链接");
+    LOGW("web", "保存快捷入口被拒：条目格式/数量/链接不合法");
     server.send(400, "application/json",
-                "{\"ok\":0,\"err\":\"有条目的链接不是 http(s)\"}");
+                "{\"ok\":0,\"err\":\"条目格式不对：只接受 http(s)，最多 8 条\"}");
     return;
   }
   String j = "{\"ok\":1,\"custom\":\"";
@@ -504,16 +624,24 @@ static void handleShortcutsSave() {
   server.send(200, "application/json", j);
 }
 
-static void handleSelfTestResult() {  if (!guard()) return;
+static void handleSelfTestResult() {
+  if (!guard()) return;
 
   SelfTest r = dns::selfTest();
-  char buf[260];
-  snprintf(buf, sizeof(buf),
-           "{\"state\":%u,\"host\":\"%s\",\"ip\":\"%s\",\"ms\":%lu}",
-           (unsigned)r.state, jsonEsc(r.host).c_str(),
-           r.ip.toString().c_str(), (unsigned long)r.ms);
+  String j;
+  j.reserve(220);
+  j += F("{\"state\":");
+  j += (unsigned)r.state;
+  j += F(",\"host\":\"");
+  j += jsonEsc(r.host);
+  j += F("\",\"ip\":\"");
+  j += r.ip.toString();
+  j += F("\",\"ms\":");
+  j += (unsigned long)r.ms;
+  j += '}';
+
   server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "application/json", buf);
+  server.send(200, "application/json", j);
 }
 
 static void handleLogDns() {
@@ -529,6 +657,7 @@ static void handleLogHttp() {
 /* 分块流式下载，用于测速 */
 static void handleSpeed() {
   if (!guard()) return;
+  if (!tokenOk()) { denyToken(); return; }
 
   long kb = server.hasArg("kb") ? server.arg("kb").toInt() : 1024;
   if (kb < 16) kb = 16;
@@ -539,19 +668,28 @@ static void handleSpeed() {
 
   server.sendHeader("Cache-Control", "no-store");
   server.chunkResponseBegin("application/octet-stream");
-  while (sent < total) {
+
+  /*
+   * 客户端中途取消（关页面/断网）时不能继续硬写 8MB：
+   * NetworkClient::write 每次都要等超时，会把主循环卡住十几秒，HTTP/DNS 一起僵死。
+   */
+  while (sent < total && server.client().connected()) {
     size_t n = total - sent;
     if (n > XDF_SPEED_CHUNK) n = XDF_SPEED_CHUNK;
     server.chunkWrite((const char *)speedBuf, n);
     sent += n;
+    delay(0);   // 让出 CPU，顺便喂看门狗
   }
+
   server.chunkResponseEnd();
 }
 
 /* ---------------- 兜底：登录门户 ---------------- */
 
 static void redirectPortal() {
-  String loc = String("http://") + g_rt.apIp.toString() + "/";
+  IPAddress ip = g_rt.apIp;
+  if (ip == IPAddress(0, 0, 0, 0)) ip = IPAddress(192, 168, 4, 1);
+  String loc = String("http://") + ip.toString() + "/";
   server.sendHeader("Location", loc, true);
   server.sendHeader("Cache-Control", "no-store");
   server.send(302, "text/plain", "open portal");
@@ -564,11 +702,13 @@ static void handleNotFound() {
   String uri = server.uri();
   logHttp(host, uri);
 
+  /* 先记下"客户端已经访问到网关"，再处理 favicon；否则播种可能少结束一次 */
+  dns::noteHttp(server.client().remoteIP(), host, uri);
+
   if (uri == "/favicon.ico") {
     server.send(204, "text/plain", "");
     return;
   }
-  dns::noteHttp(server.client().remoteIP(), host, uri);
   redirectPortal();   // 探针请求走到这里 → 302 → 系统判定需要登录
 }
 
@@ -580,34 +720,34 @@ void web::start() {
   s_token = esp_random();
   if (s_token == 0) s_token = 0x9E3779B9u;
 
-  server.on("/", handleRoot);
-  server.on("/welcome", handleWelcome);
-  server.on("/settings", handleSettings);
-  server.on("/adv", handleSettings);   // 旧链接仍然可用
-  server.on("/about", handleAbout);
-  server.on("/diag", handleDiag);
-  server.on("/saved", handleSaved);
-  server.on("/style.css", handleCss);
-  server.on("/theme.js", handleThemeJs);
-  server.on("/logo.png", handleLogo);
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/welcome", HTTP_GET, handleWelcome);
+  server.on("/settings", HTTP_GET, handleSettings);
+  server.on("/adv", HTTP_GET, handleSettings);   // 旧链接仍然可用
+  server.on("/about", HTTP_GET, handleAbout);
+  server.on("/diag", HTTP_GET, handleDiag);
+  server.on("/style.css", HTTP_GET, handleCss);
+  server.on("/theme.js", HTTP_GET, handleThemeJs);
+  server.on("/logo.png", HTTP_GET, handleLogo);
 
-  server.on("/api/state", handleState);
-  server.on("/api/token", handleToken);
-  server.on("/api/scan", handleScan);
-  server.on("/api/scan/result", handleScanResult);
-  server.on("/api/selftest/result", handleSelfTestResult);
-  server.on("/api/log/dns", handleLogDns);
-  server.on("/api/log/http", handleLogHttp);
+  server.on("/api/state", HTTP_GET, handleState);
+  server.on("/api/token", HTTP_GET, handleToken);
+  server.on("/api/scan/result", HTTP_GET, handleScanResult);
+  server.on("/api/selftest/result", HTTP_GET, handleSelfTestResult);
+  server.on("/api/log/dns", HTTP_GET, handleLogDns);
+  server.on("/api/log/http", HTTP_GET, handleLogHttp);
 
+  /* 有副作用的接口：POST + CSRF token（/api/scan 也会中断热点，必须保护） */
   server.on("/api/upstream", HTTP_POST, handleUpstream);
   server.on("/api/apppass", HTTP_POST, handleApPass);
   server.on("/api/shortcuts", HTTP_POST, handleShortcutsSave);  // 必须早于下面的 GET 注册
-  server.on("/api/shortcuts", handleShortcuts);
+  server.on("/api/shortcuts", HTTP_GET, handleShortcuts);
   server.on("/api/factory", HTTP_POST, handleFactory);
   server.on("/api/debug", HTTP_POST, handleDebug);
   server.on("/api/selftest", HTTP_POST, handleSelfTestStart);
+  server.on("/api/scan", HTTP_POST, handleScan);
 
-  server.on("/speed", handleSpeed);
+  server.on("/speed", HTTP_GET, handleSpeed);
 
   server.onNotFound(handleNotFound);
   server.begin();
