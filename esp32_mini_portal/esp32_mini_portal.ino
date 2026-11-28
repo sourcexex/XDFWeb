@@ -32,16 +32,18 @@
  *
  * 【稳定性已修复的历史坑（都保留）】：
  *   1) Core 3.x 的 DNSServer.stop() 停不掉 53 端口劫持 → 全程单 WiFiUDP，绝不 stop。
- *   2) 转发 socket 绑在 ANY 时双模下出向会走 AP 口无路由 → 绑到 STA 本地 IP。
+ *   2) 转发 socket 反复 stop/begin 重建 → lwIP pcb/堆耗尽，sendto 报 errno=12(ENOMEM)。
+ *      修法：绑 ANY:49152，在 dnsTask(core0) 内只 begin 一次，永不重建。
  *   3) AP_STA 单射频下 STA 盲扫全信道关联常被 AP 占用射频而漏掉目标 → NO_AP_FOUND（即使
  *      扫描明明能看到它）。修法：connectUplink() 先定位上级信道、再 begin(ssid,pass,ch) 直连；
  *      softAP 也钉到同一信道，保证两边同频。
- *   4) STA 省电致连上后掉线 → setSleep(false) + setAutoReconnect(true)。
+ *   4) STA 省电致连上后掉线 → setSleep(false)。
  *   5) 转发包漏 memcpy 致畸形查询 → buildFwdPacket 先整包复制再改事务号。
- *   6) 【核心根治】uplinkTick 每 30s 重调 WiFi.begin() → AP_STA 单射频下每次 STA 重连扫描
- *      都会打断 AP 信标，已连手机被踢，表现为「热点又没了」。改为：STA 只发起一次连接，
- *      之后完全交给 setAutoReconnect(true) 由驱动层自动重连；uplinkTick 只做「连上/掉线」
- *      状态侦测来开关 NAPT，绝不主动重连。boot 也改为非阻塞，不 delay 卡 12s。
+ *   6) 【热点消失根治】setAutoReconnect(true) 每次掉线都由驱动层全信道扫描重连，
+ *      AP_STA 单射频下会把 AP 信标挤掉 → 运行一段时间后「热点彻底搜不到」。
+ *      修法：全局 setAutoReconnect(false)，重连改由 uplinkTick 用 knownCh+BSSID 直连
+ *      （不扫描）做退避；另加 AP_STOP 看门狗，AP 被停且未自恢复时重新 softAP 拉起。
+ *      绝不整机重启。boot 也改为非阻塞，不 delay 卡 12s。
  */
 
 #if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
@@ -280,8 +282,7 @@ const uint8_t ATTEMPT_RETRY_MAX = 3;
 
 // 连续认证失败计数：执意保存错误密码后，autoReconnect 会后台重试；
 // 若连续 N 次都是确定的认证失败，则停掉自动重连以保住热点（AP 不被反复打断）。
-uint8_t consecAuthFail = 0;
-const uint8_t AUTH_FAIL_LIMIT = 6;
+uint8_t consecAuthFail = 0;   // 连续认证失败次数：仅用于退避递增，不再有"停止重连"上限
 
 // 最近 WiFi 扫描结果（设置页配网用，纯 HTML 表单无需 JS）
 struct ScannedAP { String ssid; int32_t rssi; uint8_t ch; uint8_t enc; uint8_t bssid[6]; };
@@ -293,6 +294,12 @@ uint32_t lastScanMs = 0;
 uint32_t lastWifiCheck = 0;
 int clientCount = 0;   // AP 当前接入客户端数（事件驱动维护，首页展示）
 int lastUpCh = 0;      // 最近一次 STA 成功连上的上级信道（重连时直连，避免再扫描打断射频）
+// ---- AP 存活看门狗 ----
+// AP_STA 单射频下，AP 可能因信道重协商/驱动异常被停掉，此后无人重新拉起 → 热点彻底消失。
+// 收到 AP_STOP 记时；若超过 AP_RECOVER_MS 仍未自行 AP_START，则由心跳重新 softAP 拉起。
+uint32_t apStopAt = 0;
+bool apStopSeen = false;
+const uint32_t AP_RECOVER_MS = 15000UL;
 uint32_t uplinkRetryAt = 0;  // 连续认证失败保护期结束时间：到点自动恢复重试，绝不永久停连
 uint8_t upBssid[6] = {0};    // 扫描到的目标 AP 的 MAC（同 SSID 多个 AP/中继时锁定最强的那个，防止连错弱 BSS）
 
@@ -395,17 +402,24 @@ void onStaDisconnected(arduino_event_id_t ev, arduino_event_info_t info) {
   // 连续认证失败保护：出现确定的认证/连接失败，累计计数；达到上限就停掉自动重连，
   // 避免「执意保存错误密码」后驱动层每轮重连反复打断 AP 信标（否则又变「热点又没了」）。
   // 用户可到设置页点「重新连接」手动再试；配置本身已落盘、不会丢。
+  // ★ 驱动层自动重连已全局关闭：WiFi.begin() 失败后不会自己再试。
+  //   所以「每一次」掉线都必须在这里安排一次受控退避重试，否则上级永久离线。
+  //   认证类失败退避递增（连续失败越多间隔越长，最少打扰 AP），非认证类固定 30s。
   bool authFail = (r==202 || r==15 || r==204 || r==2 || r==23 || r==201);
   if (authFail) {
     consecAuthFail++;
-    if (consecAuthFail >= AUTH_FAIL_LIMIT) {
-      WiFi.setAutoReconnect(false);
-      uplinkRetryAt = millis() + 180000UL;   // 暂停 3 分钟保护热点，到点由 uplinkTick 自动重试一次（绝不永久停连）
-      logf("[CP] 连续 %u 次连接失败，暂停自动重连 3 分钟以保护热点；到点会自动重试一次，"
-           "也可到设置页点「重新连接」立即重试\n", (unsigned)consecAuthFail);
-    }
+    uint32_t backoff = 30000UL * consecAuthFail;              // 30s, 60s, 90s...
+    if (backoff > 180000UL) backoff = 180000UL;               // 封顶 3 分钟
+    if (!uplinkRetryAt) uplinkRetryAt = millis() + backoff;   // 已有待重试就不覆盖，避免刷屏
+    logf("[CP] 连接失败（连续 %u 次），%u 秒后受控直连重试（不扫描、保护热点）；"
+         "也可到设置页点「重新连接」立即重试\n", (unsigned)consecAuthFail, (unsigned)(backoff/1000));
   } else {
+    // 非认证类掉线（beacon timeout / reason 200 等）：固定 30s 退避直连
     consecAuthFail = 0;
+    if (!uplinkRetryAt) {
+      uplinkRetryAt = millis() + 30000UL;
+      logf("[CP] 上级 WiFi 掉线（非认证类），30s 后受控直连重试（不扫描、保护热点）\n");
+    }
   }
 }
 
@@ -429,8 +443,15 @@ void onStaGotIp(arduino_event_id_t ev, arduino_event_info_t info) {
 // 这是 martin-ger/esp32_nat_router 里 "Re-enable NAPT on every AP start" 的 Arduino 对应实现。
 void onApStart(arduino_event_id_t ev, arduino_event_info_t info) {
   if (ev != ARDUINO_EVENT_WIFI_AP_START) return;
+  apStopSeen = false; apStopAt = 0;   // AP 已恢复，撤销看门狗
   logf("[CP] 热点已(重新)启动，重新启用 NAPT\n");
   if (hasUplink) WiFi.AP.enableNAPT(true);
+}
+// AP 被停（信道切换/驱动异常）：记时，交给 apWatchdog() 判断是否需要重新拉起。
+void onApStop(arduino_event_id_t ev, arduino_event_info_t info) {
+  if (ev != ARDUINO_EVENT_WIFI_AP_STOP) return;
+  if (!apStopSeen) { apStopSeen = true; apStopAt = millis(); }
+  logf("[CP] !! 收到 AP_STOP（热点被停），启动 %u 秒恢复看门狗\n", (unsigned)(AP_RECOVER_MS/1000));
 }
 
 // AP 客户端上下线：首页显示「已连接 N 台设备」，也证明 AP 还活着（没掉）
@@ -934,9 +955,9 @@ void handleWifiResult() {
     connectUplink(attemptSsid, attemptPass, attemptSeenCh, upBssid);
   }
 
-  if (ok) {   // ★ 连上才算配好：落盘 + 开自动重连 + 开 NAPT
+  if (ok) {   // ★ 连上才算配好：落盘 + 开 NAPT；重连交给受控直连（不驱动层扫描）
     saveConfig(effUrl, effAp, attemptSsid, attemptPass, effMode, effAllow, effBlock);
-    WiFi.setAutoReconnect(true);
+    WiFi.setAutoReconnect(false);   // 见文件头说明：驱动层自动重连会全信道扫描挤掉 AP 信标
     bool naptOk = WiFi.AP.enableNAPT(true);
     hasUplink = true; attemptActive = false;
     logf("[CFG] 配网成功：SSID=\"%s\" 已保存 | NAPT %s\n", attemptSsid.c_str(),
@@ -999,10 +1020,11 @@ void handleWifiForce() {
     web.send(302, "text/plain", "");
     return;
   }
-  // 落盘（即使没连上），后台持续重试；consecAuthFail 从 0 起算，给满 AUTH_FAIL_LIMIT 次机会
+  // 落盘（即使没连上），后台由 uplinkTick 受控直连持续重试
   saveConfig(effUrl, effAp, attemptSsid, attemptPass, effMode, effAllow, effBlock);
   consecAuthFail = 0;
-  WiFi.setAutoReconnect(true);   // 后台静默重试，不在 uplinkTick 里锤 AP
+  WiFi.setAutoReconnect(false);  // 后台重试交给 uplinkTick 的受控直连，不驱动层扫描
+  uplinkRetryAt = millis() + 30000UL;   // 30s 后受控直连重试一次（带已知信道，不挤 AP）
   attemptActive = false;
   logf("[CFG] 执意保存配置：SSID=\"%s\" 已存盘，设备将在后台持续重试连接\n", attemptSsid.c_str());
   String b;
@@ -1345,21 +1367,36 @@ void forceUplinkRetry() {
   connectUplink(effSta, effPass, lastUpCh, upBssid);   // 带上已知信道 + BSSID 直连，绕开 NO_AP_FOUND，且不再全信道扫描打断射频
   logf("[CP] 立即重连上级 WiFi：SSID=\"%s\" 密码长度=%u\n", effSta.c_str(), (unsigned)effPass.length());
 }
+// AP 存活看门狗：AP 被停且超过阈值仍未自行恢复 → 重新拉起热点（在 core1 心跳里调用）。
+// 只重建 AP 接口，不重启整机、不动 STA 连接（避开旧版整机重启看门狗踩过的坑）。
+void apWatchdog() {
+  if (!apStopSeen) return;                       // 没收到 AP_STOP，或已被 AP_START 清除
+  if (millis() - apStopAt < AP_RECOVER_MS) return; // 给正常信道切换留恢复窗口
+  apStopSeen = false; apStopAt = 0;              // 单次触发，避免反复 softAP
+  int ch = lastUpCh > 0 ? lastUpCh : 1;          // 钉回已知上级信道，不盲扫
+  bool ok = WiFi.softAP(effAp.c_str(), nullptr, ch);
+  if (ok && hasUplink) WiFi.AP.enableNAPT(true);
+  logf("[CP] AP 看门狗：热点已重新拉起 SSID=%s 信道=%d 结果=%s\n",
+       effAp.c_str(), ch, ok ? "成功" : "失败(将再等下一次 AP_STOP)");
+}
+
 void uplinkTick() {
+  // ---- AP 存活看门狗（每个 loop 都查，内部自己去抖）----
+  apWatchdog();
   // ---- 失败保护期到点：自动恢复一次（只此一次，不是周期锤）----
   // 旧版连续失败后 setAutoReconnect(false) 就再也不连了，上级永久离线；这里做退避自愈。
   if (uplinkRetryAt && millis() >= uplinkRetryAt && effSta.length()) {
     uplinkRetryAt = 0;
-    consecAuthFail = 0;
-    WiFi.setAutoReconnect(true);
-    logf("[CP] 3 分钟失败保护期结束，自动重试上级 WiFi（信道=%d + BSSID 锁定）\n", lastUpCh);
+    // 不重新打开 setAutoReconnect：那会让驱动层反复全信道扫描挤掉 AP 信标。
+    // 每次退避到点只直连一次；失败则由 onStaDisconnected 再次安排退避，绝不永久停连。
+    logf("[CP] 失败保护期结束，受控直连重试上级 WiFi（信道=%d + BSSID 锁定，不扫描）\n", lastUpCh);
     connectUplink(effSta, effPass, lastUpCh, upBssid);
     return;   // 让这次连接独立跑，心跳 30s 后再报状态
   }
 
-  // 注意：曾有「连续断线 5 分钟 ESP.restart() 看门狗」，已移除。
-  // 原因：reason 15/201 是密码/兼容性问题，重启解决不了，反而每 5 分钟定时把热点搞没。
-  // 上级重连只由上面的「3 分钟退避重试」+ setAutoReconnect 驱动层负责，热点永不主动重启。
+  // 注意：曾有「连续断线 5 分钟 ESP.restart() 整机看门狗」，已移除（重启解决不了密码问题，
+  // 反而定时把热点搞没）。上级重连只由上面的「受控直连退避」负责；AP 掉了由 apWatchdog()
+  // 只重建 AP 接口，绝不整机重启。
   if (millis() - lastWifiCheck < 30000) return;   // 30s 一次心跳，绝不做高频动作
   lastWifiCheck = millis();
   bool now = (WiFi.status() == WL_CONNECTED);
@@ -1381,7 +1418,7 @@ void uplinkTick() {
       logf("[CP] 心跳：上级 WiFi 未连（失败保护中，约 %u 秒后自动重试）\n",
            (unsigned)((uplinkRetryAt - millis()) / 1000));
     else
-      logf("[CP] 心跳：上级 WiFi 未连（setAutoReconnect 驱动层自动重连中）\n");
+      logf("[CP] 心跳：上级 WiFi 未连（受控直连重试待发，禁用驱动层扫描以保护热点）\n");
   }
 }
 
@@ -1501,7 +1538,10 @@ void setup() {
   // 该 API 必须在 start 之前调用，否则会切换 PHY init data、扰乱 softAP 信道导致热点消失（已踩坑，勿加回）。
   WiFi.mode(WIFI_AP_STA);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);   // 最大发射功率：改善 AP/STA 双向信号，降低延迟与丢包
-  WiFi.setAutoReconnect(true);   // 驱动层持续自动重连
+  // ★ 不用驱动层自动重连：AP_STA 单射频下，setAutoReconnect(true) 每次掉线都会全信道扫描，
+  //   扫描期间 AP 信标被挤掉 → 运行一段时间后「热点完全搜不到」。
+  //   改为 setAutoReconnect(false)，重连全部由 uplinkTick 用 knownCh+BSSID 直连做退避（不扫描）。
+  WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);          // 关 STA 省电，防连上后掉线
   // ---- 以下为 ESP32 单射频中继的「降延迟」旋钮（数据流由底层 NAPT 转发，这些直接作用于 WiFi 驱动）----
   // 注：AMPDU 帧聚合的开关在 IDF v5.5 只能在 esp_wifi_init 时通过 wifi_init_config_t 设置，
@@ -1514,6 +1554,7 @@ void setup() {
   WiFi.onEvent(onStaDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.onEvent(onStaGotIp,        ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.onEvent(onApStart,         ARDUINO_EVENT_WIFI_AP_START);   // AP 因信道变化重启后补开 NAPT
+  WiFi.onEvent(onApStop,          ARDUINO_EVENT_WIFI_AP_STOP);    // AP 被停 → 看门狗兜底重新拉起
   WiFi.onEvent(onApStaConnected,  ARDUINO_EVENT_WIFI_AP_STACONNECTED);
   WiFi.onEvent(onApStaDisconnected, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED);
 
