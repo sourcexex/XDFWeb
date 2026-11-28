@@ -72,7 +72,10 @@ const char* PROBE_HOSTS[] = {
   "clients3.google.com", "clients4.google.com", "connectivitycheck.gstatic.com",
   "www.gstatic.com", "www.google.com", "play.googleapis.com",
   "captive.apple.com", "www.apple.com", "www.airport.us", "www.appleiphonecell.com",
-  "www.msftconnecttest.com", "www.msftncsi.com", "ipv6.msftncsi.com", "dns.msftncsi.com",
+  // 微软探测用【裸域】：isProbeHost 匹配「等于或子域」，裸域可同时覆盖 www.msftconnecttest.com
+  // 和浏览器地址栏里的 msftconnecttest.com/redirect（不带 www）——后者曾漏劫持，解析到真实 IP
+  // 2.17.106.142:443 导致证书错误、门户加载不出来。
+  "msftconnecttest.com", "msftncsi.com", "ipv6.msftncsi.com", "dns.msftncsi.com",
   "detectportal.firefox.com", "success.t-mobile.com", "connectivity-check.ubuntu.com",
   "nmcheck.gnome.org"
 };
@@ -1592,7 +1595,8 @@ void setup() {
     "/hotspot-detect.html", "/generate_204", "/gen_204",
     "/connecttest.txt", "/ncsi.txt", "/fwlink",
     "/success.txt", "/success.html", "/canonical.html",
-    "/library/test/success.html"
+    "/library/test/success.html",
+    "/redirect", "/redirect.html"   // 微软 CNA 弹窗地址栏用的路径
   };
   for (const char* p : PROBE_PATHS) web.on(p, probeResponse);
 
