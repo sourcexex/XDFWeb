@@ -576,7 +576,9 @@ int buildLocalReply(const uint8_t* q, int qend, uint16_t qtype,
   out[k++] = 0xC0; out[k++] = 0x0C;
   out[k++] = 0x00; out[k++] = 0x01;
   out[k++] = 0x00; out[k++] = 0x01;
-  out[k++] = 0x00; out[k++] = 0x00; out[k++] = 0x00; out[k++] = 0x1E;
+  // TTL 5s（不是 30s）：放行后客户端系统缓存的 192.168.4.1 尽快过期，
+  // 否则放行后 30s 内访问外网域名仍命中旧缓存 → 打不开。探测域名短 TTL 也让弹窗更稳。
+  out[k++] = 0x00; out[k++] = 0x00; out[k++] = 0x00; out[k++] = 0x05;
   out[k++] = 0x00; out[k++] = 0x04;
   out[k++] = localIP[0]; out[k++] = localIP[1]; out[k++] = localIP[2]; out[k++] = localIP[3];
   out[7] = 1;
@@ -740,13 +742,19 @@ void handleGo() {
 //  代价（用户已确认接受）：设备状态栏可能显示"无 Internet/需登录"，手机可能询问是否切蜂窝数据。
 //  （绝不返回 204/Success/文本标准答案，否则系统判定"已联网"就会自动关掉门户弹窗。）
 void probeResponse() {
-  // 探测请求打到本板 = 客户端正在做联网检测：学习这个探针域名，然后直接把门户页返回。
+  // 探测请求打到本板 = 客户端正在做联网检测：标记已见门户（结束播种），并学习这个探针域名。
+  seedMarkVisited(web.client().remoteIP());
   learnProbeHost(web.hostHeader(), web.uri());
-  // ★ 不再跨主机 302：Chrome 的 CNA 窗口对「探测域名 → 192.168.4.1」这种跨 host 重定向
-  //   处理有差异，实测会渲染成 HTTP ERROR 500 且看不到门户。直接 200 返回门户 HTML，
-  //   既让 CNA 直接显示登录页，又不是系统期待的标准答案 → 弹窗不会自动关闭。
-  //   handleRoot() 内部会 seedMarkVisited() 结束播种。
-  handleRoot();
+  // ★ 必须 302 到门户 IP 的【绝对 URL】（XDFWeb 成熟做法：探针一律 302，永不返回 204/标准答案）：
+  //   1) 系统/CNA 收到重定向 → 判定「有门户、需登录」→ 弹窗保持，不会自动关。
+  //   2) 浏览器跟随 302 后地址栏变成 http://192.168.4.1/，此后 /go /config 等相对请求
+  //      都基于板子 IP，不再依赖被劫持的探测域名 —— 否则地址栏停在 www.msftconnecttest.com，
+  //      后续请求走 DoH/系统缓存拿到真实 IP，请求到不了板子（表现为"登录页无法加载、无法跳转"）。
+  //   历史 HTTP 500 的真因是 seedMux 临界区内堆分配死锁（已修），不是 302 本身。
+  String loc = String("http://") + apIP.toString() + F("/");
+  web.sendHeader("Location", loc, true);
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(302, "text/plain", "open portal");
 }
 
 // 设置页：改网址/模式/放行域/屏蔽域/热点名 + 扫描附近 WiFi 配网
@@ -1642,10 +1650,14 @@ void setup() {
     delay(300); ESP.restart();
   });
   web.onNotFound([]() {
-    // 未知路径（含厂商私有探测端点）直接返回门户页，不再跨主机 302 —— 与 probeResponse 同理，
-    // 避免 Chrome CNA 把跨 host 重定向渲染成 HTTP 500。放行状态只影响 DNS/NAPT，不影响这里。
+    // 未知路径（含厂商私有探测端点）同样 302 到门户 IP 绝对 URL，与 probeResponse 一致。
+    // 放行状态只影响 DNS/NAPT，不影响这里：始终让系统认为「有门户、需登录」，弹窗保持不自动关。
+    seedMarkVisited(web.client().remoteIP());
     learnProbeHost(web.hostHeader(), web.uri());
-    handleRoot();
+    String loc = String("http://") + apIP.toString() + F("/");
+    web.sendHeader("Location", loc, true);
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(302, "text/plain", "open portal");
   });
 
   web.begin();
