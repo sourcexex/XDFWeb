@@ -92,9 +92,8 @@ bool hasUplink = false, unlocked = false, proved = false;
 #define DNS_UP_MAX 6
 IPAddress dnsUp[DNS_UP_MAX];
 int dnsUpCount = 0, dnsUpIdx = 0;
-uint8_t dnsFailStreak = 0;
 uint32_t lastSendErrLog = 0;
-uint32_t boundUpIf = 0;   // dnsOut 当前绑定的 STA 本地 IP；STA 换 IP 时在 dnsTask 内重绑
+bool dnsUpBound = false;  // 转发 socket 是否已 begin 一次（绑 ANY:49152，成功后永不重建）
 
 // 并发在途查询表：不再「一次只留一个」，浏览器一次发 A/AAAA/多域名不会被丢
 #define DNS_PEND_MAX 8
@@ -724,7 +723,6 @@ void handleGo() {
   if (!unlocked) {
     unlocked = true;
     for (int i = 0; i < DNS_PEND_MAX; i++) dnsPend[i].active = false;
-    dnsFailStreak = 0;
     logf("[CP] >>> 已放行 | 模式=%s | 白名单=%s | 黑名单=%s | 上级DNS=%s\n",
          effMode == 1 ? "B" : (effMode == 2 ? "C" : "A"),
          effMode == 1 ? (effAllow.length() ? effAllow.c_str() : "(自动=网址域名)") : "-",
@@ -1077,7 +1075,7 @@ void initUpstreamDns() {
   // 先在临界区外取网络 API 的值（lwIP 调用不可在关中断的临界区内做）
   IPAddress d0 = WiFi.dnsIP(0), d1 = WiFi.dnsIP(1), gw = WiFi.gatewayIP();
   portENTER_CRITICAL(&dnsUpMux);
-  dnsUpCount = 0; dnsUpIdx = 0; dnsFailStreak = 0;
+  dnsUpCount = 0; dnsUpIdx = 0;
   addUpstream(d0);
   addUpstream(d1);
   addUpstream(gw);
@@ -1086,25 +1084,19 @@ void initUpstreamDns() {
   addUpstream(IPAddress(8, 8, 8, 8));
   portEXIT_CRITICAL(&dnsUpMux);
 }
-// ★ 转发 socket 只在 dnsTask（core0）内 begin/重建，绝不在 core1/事件回调里调用。
-//   历史 bug 1：setup 与 onStaGotIp 跨核调 dnsOut.begin()，begin() 内部先 stop() 掉
-//               正在被 core0 使用的 socket → 之后 endPacket() 全失败（"三路全失败"）。
-//   历史 bug 2：绑 0.0.0.0 时 AP_STA 双模的 lwIP 可能选中 AP 口（192.168.4.x 网段，
-//               无外网路由）→ sendto 报 ENETUNREACH/EHOSTUNREACH，同样三路全失败。
-//               改为绑定 STA 本地 IP，强制出向走 STA 口；STA 换 IP 时在 dnsTask 内重绑。
+// ★ 转发 socket 只在 dnsTask（core0）内 begin 一次，绝不在 core1/事件回调里调用，
+//   也绝不因发送失败或 STA 换 IP 而反复重建。
+//   实测根因（2026-11-28 日志 errno=12=ENOMEM）：绑定【具体 STA IP】+ 连续失败时 stop/begin
+//   重建，会疯狂 malloc/free 1460B 发送缓冲并新建 lwIP socket/pcb，heap 与 lwIP 资源耗尽，
+//   sendto() 持续返回 ENOMEM —— 日志里"转发 socket 已绑"反复刷屏正是重建恶性循环。
+//   成熟方案 XDFWeb：独立 upSock 绑 ANY:49152，一次 begin、永不重建，实测稳定。
+//   绑 ANY 让 lwIP 按目标地址自动选 STA 口出向（网关/DNS 都在 STA 网段），STA 换 IP 也无需重绑。
 void bindUpstream() {
-  IPAddress sta = WiFi.localIP();
-  uint32_t ip = (uint32_t)sta;
-  if (ip != 0) {
-    if (dnsOut.begin(sta, 49152)) {
-      boundUpIf = ip;
-      logf("[CP] 转发 socket 已绑 STA %s:49152（强制走 STA 口）\n", sta.toString().c_str());
-      return;
-    }
+  if (dnsUpBound) return;   // 已绑定：一次成功即锁定，永不重建
+  if (dnsOut.begin(49152)) {   // 绑 ANY:49152
+    dnsUpBound = true;
+    logf("[CP] DNS 转发 socket 就绪（ANY:49152，只初始化一次）\n");
   }
-  // STA 尚未获 IP：临时绑 ANY，dnsTask 每轮检测到 IP 变化会立刻在同一核心内重绑。
-  dnsOut.begin(49152);
-  boundUpIf = 0;
 }
 void sendDnsToClient(const IPAddress& who, uint16_t port, const uint8_t* buf, int n) {
   dnsIn.beginPacket(who, port);
@@ -1164,9 +1156,6 @@ void dnsTask(void* /*arg*/) {
   // 转发 socket 只在 dnsTask（core0）内 begin/重建，setup/事件回调绝不碰它。
   bindUpstream();
   for (;;) {
-  // STA 重连换了 IP：必须在同一核心内重绑，否则旧地址已失效、sendto 全部失败。
-  uint32_t staNow = (uint32_t)WiFi.localIP();
-  if (staNow && staNow != boundUpIf) bindUpstream();
   // 1) 上级响应：事务号高 4 位＝在途槽位，回送前还原客户端原 ID
   //    三路竞速下，同一个 proxyId 发给多个上级：第一个回的匹配成功并清槽，其余因 active=false 被丢弃。
   for (int loop = 0; loop < 12; loop++) {
@@ -1188,7 +1177,6 @@ void dnsTask(void* /*arg*/) {
       if (aip) dnsCachePut(dnsPend[slot].host, aip);
     }
     dnsPend[slot].active = false;
-    dnsFailStreak = 0;
     if (!proved) { proved = true; logf("[CP] DNS 转发实测成功\n"); }
   }
   // 2) 超时清理（竞速已大幅降低超时概率，这里只做兜底；不再主动轮换）
@@ -1295,18 +1283,13 @@ void dnsTask(void* /*arg*/) {
         // 三路全失败才释放槽（单路失败无所谓，其他路可能成功回包）
         uint32_t t = millis();
         if (t - lastSendErrLog > 3000)
-          logf("[CP] !! DNS 三路上级全部发送失败 | STA状态=%d IP=%s GW=%s errno=%d | 已绑=%s\n",
+          logf("[CP] !! DNS 三路上级全部发送失败 | STA状态=%d IP=%s GW=%s errno=%d\n",
                (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
-               errno, boundUpIf ? IPAddress(boundUpIf).toString().c_str() : "未绑");
+               errno);
         lastSendErrLog = t;
         dnsPend[slot].active = false;
-        // 连续 5 次三路全失败：可能 socket/lwIP 状态异常，在本任务(core0)内重建转发 socket。
-        // 这是唯一允许重建的位置——同核心内 stop/begin 不会打断正在使用的 dnsTask。
-        if (++dnsFailStreak >= 5) {
-          dnsFailStreak = 0;
-          boundUpIf = 0;      // 强制 bindUpstream() 重新 stop/begin（同核心内，安全）
-          bindUpstream();
-        }
+        // ★ 不再重建 socket：反复 stop/begin 是 ENOMEM 的元凶（日志里"转发 socket 已绑"刷屏）。
+        //   socket 绑 ANY 一次成功后永久复用；偶发 ENOMEM 会随瞬时压力缓解而自愈，重建只会更糟。
       }
     }
   }
