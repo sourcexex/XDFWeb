@@ -422,7 +422,13 @@ void onApStaDisconnected(arduino_event_id_t ev, arduino_event_info_t info) {
   if (clientCount > 0) clientCount--;
   logf("[CP] 客户端离开热点（当前 %d 台）\n", clientCount);
   // 全部客户端离线：清空播种状态，下次连入（含系统重新探测）会重新弹门户口
-  if (clientCount <= 0) seedResetAll();
+  // 注意：seedClients 由 dnsTask(core0) 读写，事件回调在 core1，必须加同样的临界区，
+  // 否则与 dnsTask 的 seedFind/seedEnsure 并发改写会损坏数组（之前串口 SEED 命令已加，这里漏了）。
+  if (clientCount <= 0) {
+    portENTER_CRITICAL(&seedMux);
+    seedResetAll();
+    portEXIT_CRITICAL(&seedMux);
+  }
 }
 
 String htmlEscape(const String& s) {
