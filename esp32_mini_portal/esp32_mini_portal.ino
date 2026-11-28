@@ -416,6 +416,16 @@ void onApStaConnected(arduino_event_id_t ev, arduino_event_info_t info) {
   if (ev != ARDUINO_EVENT_WIFI_AP_STACONNECTED) return;
   clientCount++;
   logf("[CP] 客户端接入热点（当前 %d 台）\n", clientCount);
+  // ★ 二次连接不弹登录提示的根因修复：
+  //   播种槽按客户端 IP 复用，seeded=true 一旦置位就"永久"不再劫持；而旧逻辑只在
+  //   onApStaDisconnected 里 clientCount<=0 时才 seedResetAll()。clientCount 是事件驱动计数，
+  //   漏事件/多客户端/DHCP 粘滞同一 IP 都会让它归不了零 —— 于是重连时旧槽 seeded=true 仍在，
+  //   seedShouldHijack 直接返回 false，只有列表内的探针域名被劫持，系统探测不到门户 → 不弹窗。
+  //   修复：任何客户端（重新）接入都清空播种槽，让它下一次 DNS 查询重新进入劫持窗口。
+  //   extraProbeHosts（学到的探针域名）不清空，保留跨连接的学习成果。
+  portENTER_CRITICAL(&seedMux);
+  seedResetAll();
+  portEXIT_CRITICAL(&seedMux);
 }
 void onApStaDisconnected(arduino_event_id_t ev, arduino_event_info_t info) {
   if (ev != ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) return;
