@@ -1005,6 +1005,18 @@ const char PAGE_DIAG[] = R"HTML(<!doctype html>
   <div class="kv" id="dout" aria-live="polite" style="margin-top:10px"></div>
 </div></div>
 
+<div class="panel"><div class="hd">延迟</div><div class="bd">
+  <div class="row"><button class="pri" id="cLatBtn" type="button" onclick="clientLatency()">测试浏览器 ↔ 网关</button></div>
+  <p class="note mono" id="cLat" role="status" aria-live="polite">—</p>
+
+  <div class="row" style="margin-top:12px"><button id="uLatBtn" type="button" onclick="upLatency()">测试网关 ↔ 上游</button></div>
+  <p class="note mono" id="uLat" role="status" aria-live="polite">—</p>
+  <div class="kv" id="uLatDetail" aria-live="polite"></div>
+
+  <p class="note">浏览器 ↔ 网关是 HTTP 往返；网关 ↔ 上游是 ESP32 做 TCP connect 往返，
+  优先测上游 DNS 53/TCP，失败再试网关 80 和 223.5.5.5:443。</p>
+</div></div>
+
 <footer><a href="/">返回门户</a><a href="/adv">高级设置</a></footer>
 </div>
 <script>
@@ -1144,6 +1156,100 @@ function dnsTest(){
       $('dout').innerHTML='<span class="k">结果</span><span>读取结果失败</span>';
     });
   }
+}
+
+function statsMs(a){
+  var min=Math.min.apply(null,a),max=Math.max.apply(null,a),sum=0,j=0;
+  for(var i=0;i<a.length;i++){
+    sum+=a[i];
+    if(i)j+=Math.abs(a[i]-a[i-1]);
+  }
+  return {
+    min:min.toFixed(1),
+    avg:(sum/a.length).toFixed(1),
+    max:max.toFixed(1),
+    jitter:(j/Math.max(1,a.length-1)).toFixed(1)
+  };
+}
+
+var cLatBusy=false;
+function clientLatency(){
+  if(cLatBusy)return;
+  cLatBusy=true;
+  var btn=$('cLatBtn'),el=$('cLat');
+  if(btn)btn.disabled=true;
+  el.textContent='测试中…';
+  var a=[];
+  (async function(){
+    try{
+      for(var i=0;i<10;i++){
+        var t=performance.now();
+        var r=await fetch('/api/state?r='+Math.random(),{cache:'no-store'});
+        if(!r.ok)throw new Error('HTTP '+r.status);
+        await r.json();
+        a.push(performance.now()-t);
+        await new Promise(function(res){setTimeout(res,50);});
+      }
+      var s=statsMs(a);
+      el.textContent='min '+s.min+' / avg '+s.avg+' / max '+s.max+' ms，抖动 '+s.jitter+' ms';
+    }catch(e){
+      el.textContent='失败：'+((e&&e.message)||e);
+    }
+    cLatBusy=false;
+    if(btn)btn.disabled=false;
+  })();
+}
+
+function postToken(u,d){
+  return tokenP.then(function(){
+    if(!TOKEN)throw new Error('no-token');
+    d.t=TOKEN;
+    return fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams(d).toString()}).then(function(r){return r.json()});
+  });
+}
+
+var uLatBusy=false;
+function upLatency(){
+  if(uLatBusy)return;
+  uLatBusy=true;
+  var btn=$('uLatBtn'),el=$('uLat'),detail=$('uLatDetail');
+  if(btn)btn.disabled=true;
+  el.textContent='测试中…';
+  detail.innerHTML='';
+
+  function upDone(){
+    uLatBusy=false;
+    if(btn)btn.disabled=false;
+  }
+  function pollUp(n){
+    fetch('/api/latency/result',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+      if(j.state==='running'&&n<30){setTimeout(function(){pollUp(n+1)},300);return;}
+      upDone();
+      if(j.state==='done'){
+        el.textContent='avg '+j.avg_ms+' ms（min '+j.min_ms+' / max '+j.max_ms+'，抖动 '+j.jitter_ms+' ms）';
+        detail.innerHTML=
+          '<span class="k">目标</span><span class="mono">'+esc(j.target)+'</span>'+
+          '<span class="k">样本</span><span>'+esc(j.samples)+'/'+esc(j.attempts)+'</span>';
+      }else if(j.state==='failed'){
+        el.textContent='失败：'+(j.target||'所有目标不可达');
+        detail.innerHTML='<span class="k">样本</span><span>'+esc(j.samples)+'/'+esc(j.attempts)+'</span>';
+      }else{
+        el.textContent='超时，请重试';
+      }
+    }).catch(function(){
+      upDone();
+      el.textContent='读取结果失败';
+    });
+  }
+
+  postToken('/api/latency',{}).then(function(j){
+    if(!j||!j.ok)throw new Error('启动失败');
+    pollUp(0);
+  }).catch(function(e){
+    upDone();
+    el.textContent='失败：'+((e&&e.message)||e);
+  });
 }
 </script>
 <button class="themebtn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换主题">☾</button>

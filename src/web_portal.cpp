@@ -15,6 +15,7 @@
 
 #include "config.h"
 #include "dns_server.h"
+#include "latency.h"
 #include "log.h"
 #include "logo.h"
 #include "net_gateway.h"
@@ -644,6 +645,50 @@ static void handleSelfTestResult() {
   server.send(200, "application/json", j);
 }
 
+/* 网关 ↔ 上游 TCP 延迟：后台任务测，前端轮询 */
+static void handleLatencyStart() {
+  if (!guard()) return;
+  if (!tokenOk()) { denyToken(); return; }
+
+  lat::beginTest();
+  server.send(200, "application/json", "{\"ok\":1,\"state\":\"running\"}");
+}
+
+static void handleLatencyResult() {
+  if (!guard()) return;
+
+  lat::Result r = lat::result();
+  const char *st = "idle";
+  if (r.state == lat::LAT_RUNNING)      st = "running";
+  else if (r.state == lat::LAT_DONE)    st = "done";
+  else if (r.state == lat::LAT_FAILED)  st = "failed";
+
+  String j;
+  j.reserve(280);
+  j += F("{\"state\":\"");
+  j += st;
+  j += F("\",\"target\":\"");
+  j += jsonEsc(String(r.target));
+  j += F("\",\"port\":");
+  j += (unsigned)r.port;
+  j += F(",\"samples\":");
+  j += (unsigned)r.samples;
+  j += F(",\"attempts\":");
+  j += (unsigned)r.attempts;
+  j += F(",\"min_ms\":");
+  j += String(r.minMs, 1);
+  j += F(",\"avg_ms\":");
+  j += String(r.avgMs, 1);
+  j += F(",\"max_ms\":");
+  j += String(r.maxMs, 1);
+  j += F(",\"jitter_ms\":");
+  j += String(r.jitterMs, 1);
+  j += '}';
+
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
+}
+
 static void handleLogDns() {
   if (!guard()) return;
   sendLogPage("DNS 日志", dns::logText());
@@ -734,6 +779,7 @@ void web::start() {
   server.on("/api/token", HTTP_GET, handleToken);
   server.on("/api/scan/result", HTTP_GET, handleScanResult);
   server.on("/api/selftest/result", HTTP_GET, handleSelfTestResult);
+  server.on("/api/latency/result", HTTP_GET, handleLatencyResult);
   server.on("/api/log/dns", HTTP_GET, handleLogDns);
   server.on("/api/log/http", HTTP_GET, handleLogHttp);
 
@@ -745,6 +791,7 @@ void web::start() {
   server.on("/api/factory", HTTP_POST, handleFactory);
   server.on("/api/debug", HTTP_POST, handleDebug);
   server.on("/api/selftest", HTTP_POST, handleSelfTestStart);
+  server.on("/api/latency", HTTP_POST, handleLatencyStart);
   server.on("/api/scan", HTTP_POST, handleScan);
 
   server.on("/speed", HTTP_GET, handleSpeed);

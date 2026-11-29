@@ -19,6 +19,7 @@
 
 #include "config.h"
 #include "dns_server.h"
+#include "latency.h"
 #include "log.h"
 #include "net_gateway.h"
 #include "state.h"
@@ -82,6 +83,7 @@ void setup() {
 
   gw::start();
   dns::start();
+  lat::start();
   web::start();
 
   LOGI("sys", "热点=%s 密码长度=%u 门户=http://%s/ 堆=%u",

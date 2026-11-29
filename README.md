@@ -37,6 +37,7 @@
 | `src/shortcuts.*` | 默认快捷入口表（**想改默认值就改这里**） |
 | `src/net_gateway.*` | AP/STA/NAPT、上游掉线重连、客户端上下线 |
 | `src/dns_server.*` | 探针劫持、上游转发、播种、统计、异步自检 |
+| `src/latency.*` | 网关 ↔ 上游 TCP 延迟测试（后台任务、HTTP 轮询） |
 | `src/web_portal.*` | HTTP 路由、鉴权、限流、JSON 接口 |
 | `src/web_ui.*` | 静态页面与样式（flash 里） |
 | `src/logo.*` | 作者头像字节数组（由 `tools/gen_logo.py` 从 `assets/logo.png` 生成） |
@@ -66,7 +67,7 @@
 | `/welcome` | **首次使用引导**：简介 + 两步走，扫描并连接上游 WiFi |
 | `/about` | **关于**：这是什么、怎么做的、已知限制、作者信息（点头像旁的"邮件"弹窗复制地址） |
 | `/settings` | **设置**：分「基础」（上游 WiFi + 本机热点密码 + 快捷访问）和「高级」（系统 / DNS / 调试 / 恢复出厂）两栏 |
-| `/diag` | 设备能力（编解码/DRM）+ 测速 + DNS 自检 |
+| `/diag` | 设备能力（编解码/DRM）+ 测速 + DNS 自检 + 延迟测试 |
 
 界面：**默认浅色**，右下角圆钮（或设置 → 基础 → 外观）可切深色，选择记在 localStorage；标题前一个**空心圆点**表示连接状态
 （绿色 = 已连接，红色 = 断开）；卡片式布局、等宽数字、无明显 logo。
@@ -115,6 +116,8 @@ var SEARCH='https://cn.bing.com/search?q=';
 | POST | `/api/debug` | 全局劫持 / 40MHz 开关（需 token） |
 | POST | `/api/selftest` | 启动异步 DNS 自检（需 token） |
 | GET | `/api/selftest/result` | 自检结果，`state`: 0 未开始 / 1 进行中 / 2 成功 / 3 失败 |
+| POST | `/api/latency` | 启动网关 ↔ 上游 TCP 延迟测试（需 token） |
+| GET | `/api/latency/result` | 延迟结果，`state`: idle / running / done / failed，含 `min_ms/avg_ms/max_ms/jitter_ms` |
 | GET | `/api/log/dns` | DNS 查询日志，`[H]` 表示被劫持 |
 | GET | `/api/log/http` | 打到网关的 HTTP 请求 |
 | GET | `/speed?kb=2048&t=<token>` | 分块流式下载，测速用（需 token） |
@@ -190,6 +193,24 @@ S3 默认按 UART 口输出日志；如果只接 S3 的 **Native USB** 口，把
 | 自检成功但 `应答=0` 且 `超时` 涨 | 上游不回 DNS 包（顺手拦 53） |
 | 自检成功、`应答` 也涨，网页仍失败 | 浏览器缓存，忘记网络重连 |
 
+**延迟怎么测**
+
+`/diag` 底部新增「延迟」面板：
+
+| 测试 | 含义 |
+|---|---|
+| 浏览器 ↔ 网关 | 连续 10 次 `/api/state` HTTP 往返，显示 min / avg / max / 抖动 |
+| 网关 ↔ 上游 | ESP32 连续 5 次 TCP connect，优先上游 DNS 的 53/TCP，失败再试网关 80、223.5.5.5:443 |
+
+也可以从电脑命令行测：
+
+```powershell
+ping -n 20 192.168.4.1
+curl.exe -o NUL -s -w "connect=%{time_connect}s ttfb=%{time_starttransfer}s`n" https://www.baidu.com/
+```
+
+> ICMP 可能被上游或 NAPT 丢弃，ping 不通时以 `/diag` 的 TCP 延迟和 `curl` 为准。
+
 **扫描不到 WiFi**
 
 - 扫描要切信道，热点会短暂中断 3-5 秒，属正常现象
@@ -248,6 +269,9 @@ NAPT 转发，TCP 窗口是端到端的，不受这个限制。
   事务 ID 随机化；缓存键用查询名而不是应答名；TTL 按记录值夹在 5–300 秒。
 - **DNS 并发**：`cfgExtra` 加锁（DNS 读 / HTTP 写）；DNS 日志加锁；
   播种表与自检状态用临界区；自检加序号，旧应答不会覆盖新结果。
+- **DNS 自检总失败**：`skipName` 遇到压缩指针时返回了“被指向名字”的结束位置，
+  导致 answer 的 TYPE/CLASS 从 question 段读取，A 记录永远解析不到；
+  现在返回原报文里指针之后的位置。正常转发不受影响，但自检和缓存会受影响。
 - **响应缓冲/解析**：DNS 名缓冲扩到 256 字节、报文缓冲扩到 2048 字节；
   解析失败（长域名/非 IN/QDCOUNT≠1）也原样转发，不再直接丢包。
 - **探针域名投毒**：只学习近期真的被本机劫持过的 Host；Host/URI 做归一化与长度限制。
@@ -271,6 +295,8 @@ NAPT 转发，TCP 窗口是端到端的，不受这个限制。
 - 补 `aria-live` / `role=status|alert|tab|tabpanel` / `aria-pressed`、键盘可操作扫描项、
   模态框焦点管理、`:focus-visible`、`color-scheme`、安全区、减少动画偏好。
 - 默认浅色 + 深色切换；深色下原生控件、placeholder、警告色对比度修正。
+- `/diag` 新增延迟面板：浏览器 ↔ 网关（10 次 HTTP RTT）与网关 ↔ 上游（5 次 TCP connect），
+  后台任务测量，不阻塞页面；显示 min / avg / max / 抖动。
 - 删除无人使用的 `/saved` 页。
 
 ### 结构
@@ -354,6 +380,7 @@ NAPT 转发，TCP 窗口是端到端的，不受这个限制。
 | 转发 | `[net] NAPT 已启用` / `NAPT 启用失败: 0x…` | 网关是否真的在转发 |
 | 门户 | `[dns] 学到探针域名 xxx（已写入 NVS）` | 为什么会自动弹门户 |
 | 解析 | `[dns] 自检成功 www.baidu.com -> 110.242.69.21（9 ms）` | 上游 DNS 通不通 |
+| 延迟 | `[lat] 延迟测试 完成：192.168.1.1:53 5/5 2.1/3.4/5.6 ms` | min/avg/max |
 | 心跳 | `[sys] up=300s heap=214000 min=198000 sta=1 …` | 每 30 秒一条 |
 
 心跳里的 `min` 是历史最低可用堆；它如果一路下行，就是内存泄漏的信号。

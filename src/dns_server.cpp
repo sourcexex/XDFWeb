@@ -294,19 +294,34 @@ static bool readName(const uint8_t *buf, int len, int &p, char *out, size_t nsz)
   return false;
 }
 
-/* 只跳过名字，不保存内容 */
+/*
+ * 只跳过名字，不保存内容。
+ *
+ * 注意返回值：必须返回"原报文里名字之后"的位置。
+ * 如果名字是压缩指针，不能返回被指向名字的结束位置 —— 那会跳回 question
+ * 段，把问题字段当成 answer 的 TYPE/CLASS 解析，A 记录永远取不到。
+ * 之前的实现就栽在这里：正常转发不受影响，但自检和缓存全部失败。
+ */
 static int skipName(const uint8_t *buf, int len, int p) {
   int pos = p;
   int jumps = 0;
+  bool jumped = false;
 
   while (pos < len) {
     uint8_t l = buf[pos];
 
-    if (l == 0) return pos + 1;
+    if (l == 0) {
+      if (!jumped) return pos + 1;
+      return p;   // p 已指向压缩指针之后
+    }
     if ((l & 0xC0) == 0xC0) {
       if (pos + 1 >= len) return -1;
       int off = ((l & 0x3F) << 8) | buf[pos + 1];
       if (off < 12 || off >= len || ++jumps > 8) return -1;
+      if (!jumped) {
+        p = pos + 2;
+        jumped = true;
+      }
       pos = off;
       continue;
     }
