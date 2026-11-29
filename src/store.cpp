@@ -269,9 +269,16 @@ bool store::addProbeHost(const String &hostIn) {
   if (g_rt.cfgExtra.length()) g_rt.cfgExtra += ',';
   g_rt.cfgExtra += h;
   String snapshot = g_rt.cfgExtra;
+  String ssid = g_rt.cfgSsid;
+  String pass = g_rt.cfgPass;
   cfgUnlock();
 
-  if (s_ready && prefs.putString("extra", snapshot) != snapshot.length()) {
+  /* 学习结果必须写进上游 blob（"up"）：load() 只认这个键，
+   * 以前单独写 "extra" 键，重启后学习列表就丢了。
+   * 还没配上游时（ssid 为空）没有可写的 blob，只留在内存里。 */
+  String blob = makeUpstreamBlob(ssid, pass, snapshot);
+  if (s_ready && ssid.length() > 0 &&
+      prefs.putString("up", blob) != blob.length()) {
     /* 写盘失败就回滚内存，避免"界面有、重启没了" */
     if (cfgLock(200)) {
       g_rt.cfgExtra = before;
