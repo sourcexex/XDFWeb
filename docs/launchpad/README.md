@@ -11,7 +11,7 @@ ESP Web Tools 的 `manifest.json`。
 | `config.toml` | Launchpad 配置；`image.*` 指向同目录的合并固件 |
 | `index.html` | GitHub Pages 根页，自动跳转到 ESP Launchpad |
 | `xdfweb-esp32.bin` | 经典 ESP32，4MB，`dio/40MHz`（构建生成，不提交） |
-| `xdfweb-esp32s3.bin` | ESP32-S3-N8，4MB 镜像，`qio/80MHz`（构建生成，不提交） |
+| `xdfweb-esp32s3.bin` | ESP32-S3-N8，4MB 镜像，`dio/80MHz`（构建生成，不提交） |
 
 上级的 `docs/index.html` 是 GitHub Pages 根页，会跳转到 ESP Launchpad。
 
@@ -70,7 +70,7 @@ https://sourcexex.github.io/XDFWeb/
 分享给用户的 Launchpad 链接：
 
 ```text
-https://espressif.github.io/esp-launchpad/?flashConfigURL=https://sourcexex.github.io/XDFWeb/launchpad/config.toml?v=2
+https://espressif.github.io/esp-launchpad/?flashConfigURL=https://sourcexex.github.io/XDFWeb/launchpad/config.toml?v=3
 ```
 
 ## 注意
@@ -88,8 +88,8 @@ https://espressif.github.io/esp-launchpad/?flashConfigURL=https://sourcexex.gith
 ### 提示 Image file not found
 
 1. 先直接在浏览器打开固件地址，确认能下载：
-   `https://sourcexex.github.io/XDFWeb/launchpad/xdfweb-esp32.bin?v=2`
-2. 用带 `?v=2` 的新 Launchpad 链接，或开无痕窗口，避免旧 404 被缓存。
+   `https://sourcexex.github.io/XDFWeb/launchpad/xdfweb-esp32.bin?v=3`
+2. 用带 `?v=3` 的新 Launchpad 链接，或开无痕窗口，避免旧 404 被缓存。
 3. 如果浏览器能下载，但 Launchpad 仍报错，通常是网络拦截了跨域大文件；
    换网络/代理，或改用 Launchpad 的 **DIY** 页签，把本地合并镜像直接选进去烧。
 4. S3 镜像已从 8MB 改成 4MB，减少下载量。
