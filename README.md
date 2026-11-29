@@ -196,7 +196,9 @@ https://espressif.github.io/esp-launchpad/?flashConfigURL=https://sourcexex.gith
 ```
 
 首次使用需要在 GitHub **Settings → Pages → Source** 选择 **GitHub Actions**，
-然后推 `v*` tag（或手动运行 `Publish ESP Launchpad` workflow）。
+然后推送 `main`（或手动运行 `Publish ESP Launchpad` workflow）。
+默认 `github-pages` 环境不允许 tag 部署；如果坚持用 tag，先在
+**Settings → Environments → github-pages** 添加 `v*` tag 规则。
 
 ## 7. 排障
 
@@ -339,7 +341,7 @@ NAPT 转发，TCP 窗口是端到端的，不受这个限制。
 - 构建实测：S3 Flash 29.5%（986,336 B / 3,342,336 B），RAM 22.1%（72,376 B）。
 - 新增 ESP Launchpad 发布：`docs/launchpad/config.toml`、
   `tools/build_launchpad.ps1` 和 `.github/workflows/launchpad-pages.yml`，
-  推送 `v*` tag 即自动构建、合并并发布 Pages。
+  推送 `main` 即自动构建、合并并发布 Pages（tag 需额外环境规则）。
 
 ## 11. 性能
 

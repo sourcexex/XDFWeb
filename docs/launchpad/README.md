@@ -43,15 +43,18 @@ python -m http.server 8000 -d docs
 
 1. GitHub 仓库 → **Settings → Pages**
 2. **Build and deployment → Source** 选 **GitHub Actions**
-3. 推送一个版本 tag：
+3. 推送到 `main`（或手动运行 workflow）：
 
 ```bash
-git tag v0.8.0
-git push origin v0.8.0
+git push origin main
 ```
 
 工作流会编译、合并、把 `docs/launchpad` 发布到 Pages，并生成一个跳转首页。
 也可以在 Actions 页面手动运行 `Publish ESP Launchpad`（`workflow_dispatch`）。
+
+> 默认的 `github-pages` 环境只允许默认分支部署，**tag 会被环境规则拒绝**。
+> 如果要用 tag 发布，先在 **Settings → Environments → github-pages →
+> Deployment branch and tag rules** 添加 `v*` tag 规则；否则请用 `main`。
 
 > 如果不用 Actions、而是让 Pages 直接从 `/docs` 分支目录发布，需要把生成的
 > `*.bin` 强制加入 Git（它们默认在 `.gitignore` 里）：

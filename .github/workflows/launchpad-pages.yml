@@ -1,9 +1,17 @@
 name: Publish ESP Launchpad
 
+# 默认的 github-pages environment 只允许默认分支部署，tag 会被保护规则拒绝。
+# 如果希望用 tag 发布，请先在 Settings -> Environments -> github-pages
+# 里添加 "v*" tag 规则，再把下面的 branches 换成 tags。
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "platformio.ini"
+      - "docs/**"
+      - ".github/workflows/launchpad-pages.yml"
   workflow_dispatch:
 
 permissions:
