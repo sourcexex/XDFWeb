@@ -7,3 +7,7 @@
 # IDE files
 .vscode/
 .idea/
+
+# ESP Launchpad 生成物（由 tools/build_launchpad.ps1 / GitHub Actions 生成）
+docs/launchpad/*.bin
+_site/

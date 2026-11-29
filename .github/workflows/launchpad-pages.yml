@@ -1,0 +1,86 @@
+name: Publish ESP Launchpad
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build both targets
+        run: pio run
+
+      - name: Merge Launchpad images
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BOOT_APP0="$(find "$HOME/.platformio/packages" -name boot_app0.bin -print -quit)"
+          if [ -z "$BOOT_APP0" ]; then
+            echo "boot_app0.bin not found"
+            exit 1
+          fi
+
+          mkdir -p _site/launchpad
+
+          pio pkg exec -p tool-esptool -- esptool --chip esp32 merge-bin \
+            -o _site/launchpad/xdfweb-esp32.bin \
+            --flash-mode dio --flash-freq 40m --flash-size 4MB --pad-to-size 4MB \
+            0x1000  .pio/build/esp32dev/bootloader.bin \
+            0x8000  .pio/build/esp32dev/partitions.bin \
+            0xe000  "$BOOT_APP0" \
+            0x10000 .pio/build/esp32dev/firmware.bin
+
+          pio pkg exec -p tool-esptool -- esptool --chip esp32s3 merge-bin \
+            -o _site/launchpad/xdfweb-esp32s3.bin \
+            --flash-mode qio --flash-freq 80m --flash-size 8MB --pad-to-size 8MB \
+            0x0     .pio/build/esp32s3/bootloader.bin \
+            0x8000  .pio/build/esp32s3/partitions.bin \
+            0xe000  "$BOOT_APP0" \
+            0x10000 .pio/build/esp32s3/firmware.bin
+
+          cp docs/launchpad/config.toml _site/launchpad/config.toml
+          cp docs/launchpad/README.md _site/launchpad/README.md
+          cp docs/index.html _site/index.html
+
+          touch _site/.nojekyll
+          ls -lh _site/launchpad
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

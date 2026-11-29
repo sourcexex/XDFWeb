@@ -41,6 +41,8 @@
 | `src/web_portal.*` | HTTP 路由、鉴权、限流、JSON 接口 |
 | `src/web_ui.*` | 静态页面与样式（flash 里） |
 | `src/logo.*` | 作者头像字节数组（由 `tools/gen_logo.py` 从 `assets/logo.png` 生成） |
+| `docs/launchpad/` | ESP Launchpad 的 `config.toml` 与发布说明 |
+| `.github/workflows/` | 自动构建并发布 ESP Launchpad Pages |
 
 ## 3. 安全模型
 
@@ -171,6 +173,30 @@ S3 默认按 UART 口输出日志；如果只接 S3 的 **Native USB** 口，把
 4. 配错了：长按 BOOT 键 5 秒恢复出厂。
 
 > ESP32 / ESP32-S3 都只支持 2.4GHz。上游是 5GHz-only 时得先开 2.4G 或手机热点。
+
+### ESP Launchpad 网页烧写
+
+仓库已带 ESP Launchpad 发布配置和工作流：
+
+- 配置：[docs/launchpad/config.toml](docs/launchpad/config.toml)
+- 说明：[docs/launchpad/README.md](docs/launchpad/README.md)
+- 本地生成合并镜像：[tools/build_launchpad.ps1](tools/build_launchpad.ps1)
+- 自动发布 Pages：[.github/workflows/launchpad-pages.yml](.github/workflows/launchpad-pages.yml)
+
+本地生成：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build_launchpad.ps1
+```
+
+发布后分享：
+
+```text
+https://espressif.github.io/esp-launchpad/?flashConfigURL=https://sourcexex.github.io/XDFWeb/launchpad/config.toml
+```
+
+首次使用需要在 GitHub **Settings → Pages → Source** 选择 **GitHub Actions**，
+然后推 `v*` tag（或手动运行 `Publish ESP Launchpad` workflow）。
 
 ## 7. 排障
 
@@ -311,6 +337,9 @@ NAPT 转发，TCP 窗口是端到端的，不受这个限制。
 - BOOT 键改为 `XDF_BOOT_PIN`，两块板默认 GPIO0。
 - S3 默认 UART 日志；只接 Native USB 时取消 `-DARDUINO_USB_CDC_ON_BOOT=1` 注释。
 - 构建实测：S3 Flash 29.5%（986,336 B / 3,342,336 B），RAM 22.1%（72,376 B）。
+- 新增 ESP Launchpad 发布：`docs/launchpad/config.toml`、
+  `tools/build_launchpad.ps1` 和 `.github/workflows/launchpad-pages.yml`，
+  推送 `v*` tag 即自动构建、合并并发布 Pages。
 
 ## 11. 性能
 
