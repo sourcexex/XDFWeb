@@ -7,6 +7,24 @@
 
 ---
 
+## 文档
+
+完整文档在 [`docs/`](docs/README.md)：
+
+| 文档 | 内容 |
+|---|---|
+| [架构](docs/architecture.md) | 启动流程、任务与并发、DNS/HTTP 子系统、状态机 |
+| [API](docs/api.md) | 页面路由、HTTP 接口、鉴权与错误码 |
+| [配置](docs/configuration.md) | 编译期常量、NVS 键、默认快捷入口 |
+| [构建与烧写](docs/build-and-flash.md) | PlatformIO、串口、Launchpad、发布流程 |
+| [排障](docs/troubleshooting.md) | 串口无输出、boot loop、门户/DNS/Launchpad 问题 |
+| [开发](docs/development.md) | 代码约定、并发/安全规则、加页面与接口 |
+| [变更记录](docs/changelog.md) | 0.8.0 与之后的修复 |
+
+AI 编码助手先读 [AGENTS.md](AGENTS.md)。
+
+---
+
 ## 1. 它怎么工作
 
 ```
@@ -42,6 +60,8 @@
 | `src/web_ui.*` | 静态页面与样式（flash 里） |
 | `src/logo.*` | 作者头像字节数组（由 `tools/gen_logo.py` 从 `assets/logo.png` 生成） |
 | `docs/launchpad/` | ESP Launchpad 的 `config.toml` 与发布说明 |
+| `docs/` | 架构、API、配置、构建、排障、开发文档（入口 `docs/README.md`） |
+| `AGENTS.md` | 给 AI 编码助手的仓库约定与易错点 |
 | `.github/workflows/` | 自动构建并发布 ESP Launchpad Pages |
 
 ## 3. 安全模型
@@ -169,7 +189,8 @@ S3 默认按 UART 口输出日志；如果只接 S3 的 **Native USB** 口，把
    第 1 步说明它是干什么的，第 2 步扫描并连接你的 2.4G WiFi。
 2. 点「保存并连接」后**不重启**，原地切上游：连上就显示"已连接"并给出「开始浏览」；
    密码错或超时会在页面上直接报错，可以立刻改。
-3. 唯一会重启的情况：上游网段和热点网段撞车（都是 192.168.4.x），需要重新规划 AP 地址。
+3. 切换上游时如果网段和热点撞车（都是 192.168.4.x），会重启重新规划 AP 地址；
+   启动时发现冲突则直接换 AP 网段。
 4. 配错了：长按 BOOT 键 5 秒恢复出厂。
 
 > ESP32 / ESP32-S3 都只支持 2.4GHz。上游是 5GHz-only 时得先开 2.4G 或手机热点。
@@ -284,6 +305,8 @@ NAPT 转发，TCP 窗口是端到端的，不受这个限制。
 - 没有 OTA、没有客户端数量限制、没有单元测试。
 
 ## 10. 0.8.0 做了什么
+
+> 更完整的版本记录（含 0.8.0 之后的修复）见 [docs/changelog.md](docs/changelog.md)。
 
 ### 修 bug
 
