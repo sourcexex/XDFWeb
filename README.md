@@ -192,7 +192,7 @@ powershell -ExecutionPolicy Bypass -File tools\build_launchpad.ps1
 发布后分享：
 
 ```text
-https://espressif.github.io/esp-launchpad/?flashConfigURL=https://sourcexex.github.io/XDFWeb/launchpad/config.toml
+https://espressif.github.io/esp-launchpad/?flashConfigURL=https://sourcexex.github.io/XDFWeb/launchpad/config.toml?v=2
 ```
 
 首次使用需要在 GitHub **Settings → Pages → Source** 选择 **GitHub Actions**，

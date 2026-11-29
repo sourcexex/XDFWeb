@@ -6,8 +6,9 @@
 .DESCRIPTION
   生成：
     docs/launchpad/xdfweb-esp32.bin     (4MB, dio/40MHz)
-    docs/launchpad/xdfweb-esp32s3.bin   (8MB, qio/80MHz)
+    docs/launchpad/xdfweb-esp32s3.bin   (4MB, qio/80MHz)
   两个文件都从 0x0 开始烧写，已包含 bootloader、分区表、boot_app0 和应用。
+  S3 板是 8MB flash，但镜像只需覆盖前 4MB（bootloader/分区/应用都在 4MB 内）。
 
 .PARAMETER OutDir
   输出目录，默认 docs/launchpad。
@@ -81,7 +82,7 @@ try {
 
     $s3Args = @(
         "--flash-mode", "qio", "--flash-freq", "80m",
-        "--flash-size", "8MB", "--pad-to-size", "8MB",
+        "--flash-size", "8MB", "--pad-to-size", "4MB",
         "0x0",     $s3Inputs[0],
         "0x8000",  $s3Inputs[1],
         "0xe000",  $bootApp0.FullName,
@@ -100,7 +101,7 @@ try {
 
     $expected = @{
         $esp32Out = 4MB
-        $s3Out    = 8MB
+        $s3Out    = 4MB
     }
     Write-Host ""
     Write-Host "生成完成：" -ForegroundColor Green
@@ -116,7 +117,7 @@ try {
     Write-Host ""
     Write-Host "发布步骤：" -ForegroundColor Cyan
     Write-Host "  1. 提交 docs/launchpad/config.toml 和生成物（或使用 GitHub Actions 发布 Pages）"
-    Write-Host "  2. Launchpad: https://espressif.github.io/esp-launchpad/?flashConfigURL=https://sourcexex.github.io/XDFWeb/launchpad/config.toml"
+    Write-Host "  2. Launchpad: https://espressif.github.io/esp-launchpad/?flashConfigURL=https://sourcexex.github.io/XDFWeb/launchpad/config.toml?v=2"
 }
 finally {
     Pop-Location
