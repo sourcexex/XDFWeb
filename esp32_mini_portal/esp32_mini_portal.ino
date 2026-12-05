@@ -98,13 +98,14 @@ uint32_t lastSendErrLog = 0;
 bool dnsUpBound = false;  // 转发 socket 是否已 begin 一次（绑 ANY:49152，成功后永不重建）
 
 // 并发在途查询表：不再「一次只留一个」，浏览器一次发 A/AAAA/多域名不会被丢
+#define DNS_HOST_MAX 128   // 域名缓冲上限；所有 DNS 热路径共用，零堆分配
 #define DNS_PEND_MAX 8
 struct DnsPend {
   bool active = false;
   IPAddress who;
   uint16_t port = 0, id = 0, proxy = 0;
   uint32_t sent = 0;
-  String host;      // 该在途查询的域名（上级应答回来时回填缓存用）
+  char host[DNS_HOST_MAX];   // 固定缓冲：应答回填缓存用，零堆分配
 };
 DnsPend dnsPend[DNS_PEND_MAX];
 uint16_t dnsTxSeq = 1;
@@ -114,7 +115,7 @@ uint16_t dnsTxSeq = 1;
 #define DNS_CACHE_MAX 48
 #define DNS_CACHE_TTL 120000UL   // 缓存 2 分钟（够覆盖后台风暴，又不至于 IP 变更失效）
 struct DnsCacheEntry {
-  String host;
+  char host[DNS_HOST_MAX];
   uint32_t ip = 0;        // a.b.c.d 顺序组合的 4 字节整数（0 = 空）
   uint32_t expire = 0;    // millis() 绝对时间
 };
@@ -127,6 +128,9 @@ int dnsCacheCursor = 0;   // 环形覆盖指针
 // 前置声明（本块在 logf / isProbeHost 定义之前用到它们）
 void logf(const char* fmt, ...);
 bool isProbeHost(const String& host);
+// ★ 纯 C 版本：零堆分配。dnsTask 在 seedMux 自旋锁临界区内必须用它，
+//   绝不能用 String 版（String(".")+p 会 malloc → 锁顺序反转 → 整板卡死）。
+bool isProbeHostC(const char* host);
 #define SEED_CLIENT_MAX 6
 #define SEED_MAX_Q      8
 #define SEED_MS         20000UL
@@ -235,11 +239,12 @@ void learnProbeHost(const String& hostIn, const String& uri) {
   if (learned) logf("[CP] 学到探针域名：%s\n", add);
 }
 
-// 查缓存：命中且未过期返回 true，ip 为 a.b.c.d 顺序的整数
-bool dnsCacheGet(const String& host, uint32_t* ip) {
+// 查缓存：命中且未过期返回 true，ip 为 a.b.c.d 顺序的整数（纯 C，零分配）
+bool dnsCacheGet(const char* host, uint32_t* ip) {
+  if (!host || !*host) return false;
   uint32_t now = millis();
   for (int i = 0; i < DNS_CACHE_MAX; i++) {
-    if (dnsCache[i].ip && dnsCache[i].host == host) {
+    if (dnsCache[i].ip && strcmp(dnsCache[i].host, host) == 0) {
       if ((int32_t)(dnsCache[i].expire - now) > 0) { *ip = dnsCache[i].ip; return true; }
       dnsCache[i].ip = 0;   // 过期，回收
       return false;
@@ -248,13 +253,14 @@ bool dnsCacheGet(const String& host, uint32_t* ip) {
   return false;
 }
 // 写缓存：同名更新，否则环形覆盖最旧
-void dnsCachePut(const String& host, uint32_t ip) {
-  if (!host.length() || !ip) return;
+void dnsCachePut(const char* host, uint32_t ip) {
+  if (!host || !*host || !ip) return;
   for (int i = 0; i < DNS_CACHE_MAX; i++)
-    if (dnsCache[i].ip && dnsCache[i].host == host) {
+    if (dnsCache[i].ip && strcmp(dnsCache[i].host, host) == 0) {
       dnsCache[i].ip = ip; dnsCache[i].expire = millis() + DNS_CACHE_TTL; return;
     }
-  dnsCache[dnsCacheCursor].host = host;
+  strncpy(dnsCache[dnsCacheCursor].host, host, DNS_HOST_MAX - 1);
+  dnsCache[dnsCacheCursor].host[DNS_HOST_MAX - 1] = 0;
   dnsCache[dnsCacheCursor].ip = ip;
   dnsCache[dnsCacheCursor].expire = millis() + DNS_CACHE_TTL;
   dnsCacheCursor = (dnsCacheCursor + 1) % DNS_CACHE_MAX;
@@ -305,29 +311,45 @@ uint8_t upBssid[6] = {0};    // 扫描到的目标 AP 的 MAC（同 SSID 多个 
 
 // ---------- 日志环形缓冲（网页 /logs 实时显示）----------
 // 所有 logf 同时打串口 + 追加到 logBuf；超过上限就丢弃最旧部分。
-String logBuf;
+// ★ 固定 char 缓冲，零堆分配：logf 被 core0(DNS) 和 core1(Web/事件) 同时调用，
+//   原来的 String logBuf += / substring 在 logMux 自旋锁内 malloc → 锁顺序反转会整板卡死。
+#define LOG_CAP 4096
+static char logBuf[LOG_CAP];
+static unsigned logLen = 0;
 bool verboseLog = false;   // DNS 逐条日志开关：默认关，避免后台服务 DNS 洪水刷屏拖慢 loop→网络栈；串口 LOG=1 打开
-// DNS 独立任务钉 core 0、WebServer 在 core 1，两边都会调 logf / 读 logBuf。
-// String 非线程安全，必须加临界区，否则双核同时拼接/读取会崩堆（重启）。
 portMUX_TYPE logMux = portMUX_INITIALIZER_UNLOCKED;
 void logf(const char* fmt, ...) {
   char tmp[300];
   va_list ap; va_start(ap, fmt);
-  vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
   va_end(ap);
+  if (n <= 0) return;
   Serial.print(tmp);   // Serial 内部自有锁，放临界区外，避免关中断时做慢 IO
+  size_t add = strlen(tmp);
   portENTER_CRITICAL(&logMux);
-  logBuf += tmp;
-  if (logBuf.length() > 4000) logBuf = logBuf.substring(logBuf.length() - 3000);
+  if (add >= LOG_CAP) {                       // 极长单行：只留尾部
+    memcpy(logBuf, tmp + add - (LOG_CAP - 1), LOG_CAP - 1);
+    logLen = LOG_CAP - 1;
+  } else {
+    if (logLen + add > LOG_CAP) {             // 丢弃最旧部分，腾出空间
+      size_t drop = logLen + add - LOG_CAP;
+      memmove(logBuf, logBuf + drop, logLen - drop);
+      logLen -= drop;
+    }
+    memcpy(logBuf + logLen, tmp, add);
+    logLen += add;
+  }
+  logBuf[logLen] = 0;
   portEXIT_CRITICAL(&logMux);
 }
-// 网页日志页读取：在临界区内拷一份，避免与 DNS 任务写 String 并发
+// 网页日志页读取：临界区内只做 memcpy，String 构造放到锁外
 String logBufSnapshot() {
-  String copy;
+  char tmp[LOG_CAP];
   portENTER_CRITICAL(&logMux);
-  copy = logBuf;
+  memcpy(tmp, logBuf, logLen);
+  tmp[logLen] = 0;
   portEXIT_CRITICAL(&logMux);
-  return copy;
+  return String(tmp);
 }
 
 // ---------- 配置校验：防 CRLF 注入 Location 头、防写坏字符串 ----------
@@ -519,62 +541,130 @@ String toHost(const String& in) {
   while (host.endsWith(".")) host = host.substring(0, host.length() - 1);
   return lowerAscii(host);
 }
-bool isProbeHost(const String& host) {
-  for (const char* p : PROBE_HOSTS)
-    if (host == p || host.endsWith(String(".") + p)) return true;
+// ★★★ 以下 C 版本是 dnsTask(core0) 热路径专用：固定缓冲 + 纯 C，零堆分配 ★★★
+// 2026-12-05 卡顿根因：旧版 isProbeHost / hostInList / dnsQuestion 全用 String，
+// 每个 DNS 包 malloc 十几次；尤其 isProbeHost 在 seedMux 自旋锁内做 String(".")+p，
+// 与 core1 的 WebServer 形成锁顺序反转 → 整板卡死。官方固件全程 char[] 所以不卡。
+
+// 基础域/子域匹配（host、base 均已小写）
+bool hostMatchC(const char* h, const char* b) {
+  if (!h || !b || !*b) return false;
+  size_t hl = strlen(h), bl = strlen(b);
+  if (bl == hl) return strcmp(h, b) == 0;
+  return hl > bl && h[hl - bl - 1] == '.' && strcmp(h + (hl - bl), b) == 0;
+}
+// URL / "host:port" → 纯 host（小写），写进调用方缓冲
+void toHostC(const char* in, char* out, size_t cap) {
+  if (!cap) return;
+  out[0] = 0;
+  if (!in) return;
+  const char* s = in;
+  while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+  const char* a = s;
+  const char* sch = strstr(s, "://");
+  if (sch) a = sch + 3;
+  const char* e = strchr(a, '/');
+  const char* q = strchr(a, '?');
+  const char* hh = strchr(a, '#');
+  if (q && (!e || q < e)) e = q;
+  if (hh && (!e || hh < e)) e = hh;
+  if (!e) e = a + strlen(a);
+  size_t n = (size_t)(e - a);
+  while (n && (a[n-1]==' '||a[n-1]=='\t'||a[n-1]=='\r'||a[n-1]=='\n')) n--;
+  for (size_t i = 0; i < n; i++) if (a[i] == ':') { n = i; break; }
+  while (n && a[n-1] == '.') n--;
+  if (n >= cap) n = cap - 1;
+  for (size_t i = 0; i < n; i++) { char c = a[i]; out[i] = (c>='A'&&c<='Z') ? (char)(c+32) : c; }
+  out[n] = 0;
+}
+// ---------- DNS 处置判定枚举（C/String 两版共用）----------
+enum { DNS_FORWARD = 0, DNS_LOCAL = 1, DNS_DENY = 2 };
+// DNS_LOCAL=本地应答(A=192.168.4.1)  DNS_DENY=NXDOMAIN  DNS_FORWARD=真实转发上级
+bool isProbeHostC(const char* h) {
+  if (!h || !*h) return false;
+  for (const char* p : PROBE_HOSTS) if (hostMatchC(h, p)) return true;
   return false;
 }
-// host 是否命中列表（基础域或任意层子域）。base 为空则自动用 effUrl 的 host。
-bool hostInList(const String& hostIn, const String& baseList, const String& fallback) {
-  String host = lowerAscii(hostIn);
-  String bases = baseList.length() ? baseList : fallback;
-  unsigned start = 0;
-  while (start < bases.length()) {
-    int comma = bases.indexOf(',', start);
-    String one = (comma < 0) ? bases.substring(start) : bases.substring(start, comma);
-    String b = toHost(one);
-    if (b.length() && (host == b || host.endsWith(String(".") + b))) return true;
-    if (comma < 0) break;
-    start = comma + 1;
+bool isExtraProbeC(const char* h) {
+  const char* p = extraProbeHosts;
+  while (*p) {
+    const char* comma = strchr(p, ',');
+    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+    while (len && *p == ' ') { p++; len--; }
+    while (len && p[len-1] == ' ') len--;
+    if (len) {                                   // 先拷出来加 '\0'，不能直接把逗号段喂给 strcmp
+      char one[DNS_HOST_MAX];
+      if (len >= sizeof(one)) len = sizeof(one) - 1;
+      memcpy(one, p, len); one[len] = 0;
+      if (hostMatchC(h, one)) return true;
+    }
+    if (!comma) break;
+    p = comma + 1;
   }
   return false;
 }
-// 模式B 白名单命中（留空自动用网址域名）
-bool hostAllowed(const String& host) { return hostInList(host, effAllow, effUrl); }
-// 模式C 黑名单命中
-bool hostBlocked(const String& host) { return hostInList(host, effBlock, ""); }
-
-// ---------- DNS 处置判定（纯函数）----------
-enum { DNS_FORWARD = 0, DNS_LOCAL = 1, DNS_DENY = 2 };
-// DNS_LOCAL=本地应答(A=192.168.4.1)  DNS_DENY=NXDOMAIN  DNS_FORWARD=真实转发上级
-uint8_t dnsAction(const String& hostIn, bool isUnlocked, int mode) {
-  if (!isUnlocked) return DNS_LOCAL;            // 未放行：全量劫持到门户
-  String h = lowerAscii(hostIn);
-  if (isProbeHost(h)) return DNS_LOCAL;         // 三种模式都把探测域名本地应答
-  if (mode == 1 && !hostAllowed(h)) return DNS_DENY;   // 白名单外拒绝
-  if (mode == 2 && hostBlocked(h))      return DNS_DENY;   // 黑名单内拒绝
+// host 是否命中逗号列表；base 为空则用 fallback。全程栈上固定缓冲。
+bool hostInListC(const char* hostIn, const char* bases, const char* fallback) {
+  char host[DNS_HOST_MAX]; toHostC(hostIn, host, sizeof(host));
+  const char* list = (bases && *bases) ? bases : fallback;
+  if (!list || !*list) return false;
+  const char* p = list;
+  while (*p) {
+    const char* comma = strchr(p, ',');
+    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+    char one[DNS_HOST_MAX];
+    if (len >= sizeof(one)) len = sizeof(one) - 1;
+    memcpy(one, p, len); one[len] = 0;
+    char b[DNS_HOST_MAX]; toHostC(one, b, sizeof(b));
+    if (*b && hostMatchC(host, b)) return true;
+    if (!comma) break;
+    p = comma + 1;
+  }
+  return false;
+}
+uint8_t dnsActionC(const char* host, bool isUnlocked, int mode) {
+  if (!isUnlocked) return DNS_LOCAL;
+  if (isProbeHostC(host)) return DNS_LOCAL;
+  if (mode == 1 && !hostInListC(host, effAllow.c_str(), effUrl.c_str())) return DNS_DENY;
+  if (mode == 2 && hostInListC(host, effBlock.c_str(), "")) return DNS_DENY;
   return DNS_FORWARD;
 }
-
-// 解析查询第一个 question 的域名；返回 question 段结束偏移，失败 -1
-int dnsQuestion(const uint8_t* p, int n, String& out) {
-  if (n < 17) return -1;
-  int i = 12; out = "";
+// 解析查询第一个 question 的域名到 char 缓冲（已小写），返回 question 段结束偏移
+int dnsQuestionC(const uint8_t* p, int n, char* out, size_t cap) {
+  if (n < 17 || cap < 2) return -1;
+  int i = 12; size_t o = 0; out[0] = 0;
   while (i < n) {
     int l = p[i];
     if ((l & 0xC0) || l > 63) return -1;
     if (l == 0) break;
     if (i + 1 + l > n) return -1;
-    if (out.length()) out += ".";
-    for (int k = 0; k < l; k++) {
-      char c = (char)p[i + 1 + k];
-      if (c >= 'A' && c <= 'Z') c += 32;
-      out += c;
-    }
+    if (o + (size_t)l + (o ? 1u : 0u) >= cap) return -1;
+    if (o) out[o++] = '.';
+    for (int k = 0; k < l; k++) { char c = (char)p[i+1+k]; if (c>='A'&&c<='Z') c += 32; out[o++] = (char)c; }
+    out[o] = 0;
     i += 1 + l;
   }
-  if (i + 4 >= n || !out.length()) return -1;
+  if (i + 4 >= n || o == 0) return -1;
   return i + 5;
+}
+
+// ---- 以下 String 版本供网页/串口/测试使用（低频，不在 DNS 热路径）----
+bool isProbeHost(const String& host) { return isProbeHostC(host.c_str()); }
+bool hostInList(const String& hostIn, const String& baseList, const String& fallback) {
+  return hostInListC(hostIn.c_str(), baseList.c_str(), fallback.c_str());
+}
+bool hostAllowed(const String& host) { return hostInListC(host.c_str(), effAllow.c_str(), effUrl.c_str()); }
+bool hostBlocked(const String& host) { return hostInListC(host.c_str(), effBlock.c_str(), ""); }
+
+// ---------- DNS 处置判定（String 包装，供网页/测试使用）----------
+uint8_t dnsAction(const String& hostIn, bool isUnlocked, int mode) {
+  return dnsActionC(hostIn.c_str(), isUnlocked, mode);
+}
+int dnsQuestion(const uint8_t* p, int n, String& out) {
+  char b[DNS_HOST_MAX];
+  int r = dnsQuestionC(p, n, b, sizeof(b));
+  out = b;
+  return r;
 }
 int buildNxDomain(const uint8_t* q, int qend, uint8_t* out, int outCap) {
   if (qend < 12 || qend > outCap) return 0;
@@ -1194,7 +1284,7 @@ void dnsTask(void* /*arg*/) {
     a[1] = dnsPend[slot].id & 0xFF;
     sendDnsToClient(dnsPend[slot].who, dnsPend[slot].port, a, rn);
     // 回填缓存：把上级答的 A 记录按域名存起来，后续同域名查询本地秒回
-    if (dnsPend[slot].host.length()) {
+    if (dnsPend[slot].host[0]) {
       uint32_t aip = extractAnswerA(a, rn);
       if (aip) dnsCachePut(dnsPend[slot].host, aip);
     }
@@ -1208,7 +1298,10 @@ void dnsTask(void* /*arg*/) {
     dnsPend[i].active = false;
   }
   // 3) 客户端查询：未放行＝本地劫持；放行后＝白/黑名单过滤 / 转发
-  for (int loop = 0; loop < 12; loop++) {
+  // ★ 每轮最多 4 个查询（原 12）：单轮少占 core0，把 CPU 让给 NAPT/lwIP 数据转发。
+  //   配合末尾 delay(1)，良性让核；DNS 是请求/应答短包，4 个/轮已足够（官方固件每轮仅 1 个）。
+  static char host[DNS_HOST_MAX];
+  for (int loop = 0; loop < 4; loop++) {
     int len = dnsIn.parsePacket();
     if (len <= 0) break;
     IPAddress who = dnsIn.remoteIP();
@@ -1217,11 +1310,10 @@ void dnsTask(void* /*arg*/) {
     static uint8_t q[1500], resp[512], fwd[1500];
     int n = dnsIn.read(q, len);
     if (n < 12) continue;
-    String host;
-    int qend = dnsQuestion(q, n, host);
+    int qend = dnsQuestionC(q, n, host, sizeof(host));
     if (qend <= 0) continue;
     uint16_t qtype = dnsQType(q, qend);
-    uint8_t act = dnsAction(host, unlocked, effMode);
+    uint8_t act = dnsActionC(host, unlocked, effMode);
     if (act == DNS_FORWARD && qtype == 28) act = DNS_LOCAL;   // NAPT 只转 IPv4，逼客户端用 A
     // ★ 客户端播种（借鉴 XDFWeb）：新设备接入后，前 N 条查询（或 M 秒内）强制答成门户 IP，
     //   保证各厂商「猜不到的探针域名」也一定看到门户 → 系统必然弹窗。设备一旦真访问了门户
@@ -1234,7 +1326,8 @@ void dnsTask(void* /*arg*/) {
       seeding = seedShouldHijack(sc->seeded, sc->qcount, sc->firstMs, millis(), seedWild);
       // ★ 处于播种窗口 + 普通转发域名 → 真正改为本地应答（劫持到门户）并计数。
       //   上一轮重写此处误删了 act = DNS_LOCAL，只剩计数，导致播种完全失效、热点不弹窗。
-      if (seeding && act == DNS_FORWARD && !isProbeHost(host) && !isExtraProbe(host)) {
+      // ★ 全 C 判定：seedMux 自旋锁内零堆分配（String 版的 String(".")+p 会 malloc → 锁反转卡死）
+      if (seeding && act == DNS_FORWARD && !isProbeHostC(host) && !isExtraProbeC(host)) {
         act = DNS_LOCAL;
         sc->qcount++;
       } else {
@@ -1245,12 +1338,13 @@ void dnsTask(void* /*arg*/) {
     // DNS 逐条日志默认关闭：后台服务（steam/epicgames/...）每秒几十条，同步串口写会阻塞 loop，
     // 拉低整个转发链路。需要排查时串口发 LOG=1 打开。
     if (verboseLog) {
-      static String lastHost; static uint32_t lastLog = 0;
-      if (host != lastHost || millis() - lastLog > 1000) {
+      static char lastHost[DNS_HOST_MAX]; static uint32_t lastLog = 0;
+      if (strcmp(host, lastHost) != 0 || millis() - lastLog > 1000) {
         const char* tag = act == DNS_FORWARD ? "转发" : (act == DNS_LOCAL ? (unlocked ? "本地应答" : "劫持到门户") : "拒绝");
         const char* to  = act == DNS_FORWARD ? " -> 上级" : (act == DNS_LOCAL ? (unlocked ? " -> 192.168.4.1(不放行外网)" : " -> 192.168.4.1(未放行)") : " -> NXDOMAIN");
-        logf("[CP] DNS %s %s%s\n", tag, host.c_str(), to);
-        lastHost = host; lastLog = millis();
+        logf("[CP] DNS %s %s%s\n", tag, host, to);
+        strncpy(lastHost, host, sizeof(lastHost) - 1); lastHost[sizeof(lastHost)-1] = 0;
+        lastLog = millis();
       }
     }
     if (act == DNS_LOCAL) {
@@ -1285,7 +1379,8 @@ void dnsTask(void* /*arg*/) {
     int fn = buildFwdPacket(q, n, proxyId, fwd, (int)sizeof(fwd));
     dnsPend[slot].active = true; dnsPend[slot].who = who; dnsPend[slot].port = port;
     dnsPend[slot].id = dnsId(q, n); dnsPend[slot].proxy = proxyId; dnsPend[slot].sent = millis();
-    dnsPend[slot].host = host;   // 应答回来时据此回填缓存
+    strncpy(dnsPend[slot].host, host, DNS_HOST_MAX - 1);   // 应答回来时据此回填缓存
+    dnsPend[slot].host[DNS_HOST_MAX - 1] = 0;
     if (fn > 0) {
       // ★ 三路并发竞速：同一事务号同时发给前 3 个上级，谁先回包用谁。
       //   消除了旧逻辑「发给单个 → 超时 → 切换 → 再试」的秒级等待（日志里大量"连续超时切换"的根因）。
@@ -1524,7 +1619,7 @@ void handleSerial() {
 // ===================== setup / loop =====================
 void setup() {
   Serial.begin(115200);
-  logBuf = "";
+  logBuf[0] = 0; logLen = 0;
   logf("\n[CP] 极简门户 v2 启动\n");
   loadConfig();
   logf("[CP] 生效上级 WiFi：SSID=\"%s\" 密码长度=%u | 来源=%s\n",
@@ -1699,4 +1794,7 @@ void loop() {
   uplinkTick();
   web.handleClient();
   handleSerial();
+  // ★ 对齐官方固件：handleClient() 非阻塞，没延时 core1 会疯狂空转，
+  //   和 lwIP/NAPT 数据转发抢 CPU → 延迟飙升。让出 2ms，吞吐反而更高。
+  delay(2);
 }
