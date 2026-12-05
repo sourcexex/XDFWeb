@@ -1500,7 +1500,7 @@ void apWatchdog() {
   if (!apStopSeen) return;                       // 没收到 AP_STOP，或已被 AP_START 清除
   if (millis() - apStopAt < AP_RECOVER_MS) return; // 给正常信道切换留恢复窗口
   apStopSeen = false; apStopAt = 0;              // 单次触发，避免反复 softAP
-  int ch = pickApChannel(lastUpCh);              // 标准信道避让，与 setup 一致
+  int ch = pickApChannel(lastUpCh);              // 同信道跟随上级，与 setup 一致
   bool ok = WiFi.softAP(effAp.c_str(), nullptr, ch);
   if (ok && hasUplink) WiFi.AP.enableNAPT(true);
   logf("[CP] AP 看门狗：热点已重新拉起 SSID=%s 信道=%d 结果=%s\n",
@@ -1536,7 +1536,7 @@ void uplinkTick() {
   }
   if (now) {
     int r = WiFi.RSSI();
-    logf("[CP] 心跳：上级 WiFi 正常 | 信号=%d dBm | 可用内存=%u KB | 上级信道=%d/热点信道=%d(标准信道避让)%s\n",
+    logf("[CP] 心跳：上级 WiFi 正常 | 信号=%d dBm | 可用内存=%u KB | 上级信道=%d/热点信道=%d(同信道)%s\n",
          r, (unsigned)(ESP.getFreeHeap() / 1024), WiFi.channel(), pickApChannel(WiFi.channel()),
          r < -75 ? "（偏弱：建议把板子挪近路由器或换个少人用的信道，可显著降低延迟/丢包）" : "");
   }
@@ -1717,7 +1717,7 @@ void setup() {
   //   曾试过 channel=0 让 IDF 自动跟随，但配合国家码调用会扰乱 softAP 信道配置导致热点消失，已回退。
   int apCh = pickApChannel(upCh);
   WiFi.softAP(effAp.c_str(), nullptr, apCh);
-  logf("[CP] 热点已启动 SSID=\"%s\" 信道=%d（上级信道=%d，标准信道避让）| AP IP=%s\n",
+  logf("[CP] 热点已启动 SSID=\"%s\" 信道=%d（上级信道=%d，同信道跟随）| AP IP=%s\n",
        effAp.c_str(), apCh, upCh, WiFi.softAPIP().toString().c_str());
 
   if (effSta.length() > 0) {
