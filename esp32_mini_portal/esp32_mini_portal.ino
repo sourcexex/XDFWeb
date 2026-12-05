@@ -1664,9 +1664,10 @@ void setup() {
   // 注意：不要在 WiFi.mode()（内部已 esp_wifi_start）之后调 esp_wifi_set_country_code——
   // 该 API 必须在 start 之前调用，否则会切换 PHY init data、扰乱 softAP 信道导致热点消失（已踩坑，勿加回）。
   WiFi.mode(WIFI_AP_STA);
-  // 19.5dBm：历史唯一验证过「弹窗正常」的功率档。15dBm 实测导致门户不弹（信号掉到临界，
-  // DNS 应答丢失）；异信道也验证过会恶化。这两个旋钮都不要动，卡顿根因在别处。
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+  // 15dBm：实测最优档。19.5dBm 时 ping 192.168.4.1（AP 段本机）50% 丢包/1154ms；
+  // 降到 15dBm 后 0% 丢包/201ms，且上级 WiFi 照常能连（近端过载缓解，对弱信号上级的
+  // 上行影响可忽略）。异信道仍会恶化，保持同信道跟随。
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   // ★ 不用驱动层自动重连：AP_STA 单射频下，setAutoReconnect(true) 每次掉线都会全信道扫描，
   //   扫描期间 AP 信标被挤掉 → 运行一段时间后「热点完全搜不到」。
   //   改为 setAutoReconnect(false)，重连全部由 uplinkTick 用 knownCh+BSSID 直连做退避（不扫描）。
