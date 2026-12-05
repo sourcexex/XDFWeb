@@ -1664,7 +1664,9 @@ void setup() {
   // 注意：不要在 WiFi.mode()（内部已 esp_wifi_start）之后调 esp_wifi_set_country_code——
   // 该 API 必须在 start 之前调用，否则会切换 PHY init data、扰乱 softAP 信道导致热点消失（已踩坑，勿加回）。
   WiFi.mode(WIFI_AP_STA);
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);   // 最大发射功率：改善 AP/STA 双向信号，降低延迟与丢包
+  // 发射功率不拉满：电脑/手机往往就在板子旁边，19.5dBm 会使对端接收机前端饱和（近端过载），
+  // 反而丢包/延迟飙升。15dBm 是覆盖与近端线性的平衡点。若设备离得远再调回 19.5dBm。
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   // ★ 不用驱动层自动重连：AP_STA 单射频下，setAutoReconnect(true) 每次掉线都会全信道扫描，
   //   扫描期间 AP 信标被挤掉 → 运行一段时间后「热点完全搜不到」。
   //   改为 setAutoReconnect(false)，重连全部由 uplinkTick 用 knownCh+BSSID 直连做退避（不扫描）。
