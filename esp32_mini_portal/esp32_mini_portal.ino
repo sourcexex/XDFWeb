@@ -1485,20 +1485,13 @@ void forceUplinkRetry() {
   connectUplink(effSta, effPass, lastUpCh, upBssid);   // 带上已知信道 + BSSID 直连，绕开 NO_AP_FOUND，且不再全信道扫描打断射频
   logf("[CP] 立即重连上级 WiFi：SSID=\"%s\" 密码长度=%u\n", effSta.c_str(), (unsigned)effPass.length());
 }
-// ★ AP 信道选标准 1/6/11 并尽量远离上级信道（纯函数，setup/看门狗/心跳共用）。
-// 根因：上级落在 4 这类「非标重叠信道」时，如果热点跟随钉到 4，电脑↔ESP32 这段空口
-// 会同时和周围 1、6 信道的 AP 互相重叠干扰 → 实测 ping 970ms 平均、50% 丢包，DNS 发包
-// 也跟着 ENOMEM。官方 XDFWeb 固件把 AP 固定标准信道 6 正是避开此坑；这里取与上级
-// 间隔最大的标准信道，比固定 6 更稳。AP/STA 异信道由 ESP32 硬件分时复用，代价远小于同频干扰。
+// ★ AP 信道跟随上级（纯函数，setup/看门狗/心跳共用）。
+// 实测对比（2026-12-05）：跟随上级信道 4 → ping 970ms/50% 丢包；
+// 强行改标准信道 11（与 STA 异信道）→ ping 恶化到 2159ms/75% 丢包。
+// 结论：单射频 AP_STA 异信道的分时切换代价 >> 同频重叠干扰，必须同信道。
+// 想进一步降低干扰只能改【上级路由器】的信道到 1/6/11，板子侧跟随即可。
 int pickApChannel(int upCh) {
-  static const int standard[3] = { 1, 6, 11 };
-  int best = 6, bestGap = -1;
-  for (int i = 0; i < 3; i++) {
-    int d = standard[i] > upCh ? standard[i] - upCh : upCh - standard[i];
-    if (upCh <= 0) d = (standard[i] == 6) ? 99 : 50;   // 没扫到上级：默认 6
-    if (d > bestGap) { bestGap = d; best = standard[i]; }
-  }
-  return best;
+  return upCh > 0 ? upCh : 6;   // 同信道跟随；扫不到上级才用默认 6
 }
 
 // AP 存活看门狗：AP 被停且超过阈值仍未自行恢复 → 重新拉起热点（在 core1 心跳里调用）。
@@ -1718,7 +1711,7 @@ void setup() {
        upCh ? "" : "（未扫到，按默认信道起 AP，STA 持续重试）");
 
   WiFi.softAPConfig(apIP, apIP, netMask, IPAddress(0, 0, 0, 0), apIP);
-  // ★ 热点固定标准信道 1/6/11，不再跟随上级到 4/5/9 这类重叠信道（卡顿根因，见 pickApChannel）。
+  // ★ 热点跟随上级信道（单射频 AP_STA 必须同信道；异信道实测 ping 从 970ms 恶化到 2159ms）。
   //   曾试过 channel=0 让 IDF 自动跟随，但配合国家码调用会扰乱 softAP 信道配置导致热点消失，已回退。
   int apCh = pickApChannel(upCh);
   WiFi.softAP(effAp.c_str(), nullptr, apCh);
