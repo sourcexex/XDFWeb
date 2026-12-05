@@ -1404,6 +1404,11 @@ void dnsTask(void* /*arg*/) {
                (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
                errno);
         lastSendErrLog = t;
+        // ★ 抑制重试风暴：上级全失败时若直接丢包，Windows 会以毫秒间隔疯狂重发同一域名，
+        //   把 lwIP pbuf 池打干（errno=12），连 NAPT 转发的 ping 都被拖到 1 秒级/50% 丢包。
+        //   本地回一条 NXDOMAIN（无权威记录、不会被长期缓存），客户端几秒后自然重试，链路得以喘息。
+        int nx = buildNxDomain(q, qend, resp, (int)sizeof(resp));
+        if (nx > 0) sendDnsToClient(who, port, resp, nx);
         dnsPend[slot].active = false;
         // ★ 不再重建 socket：反复 stop/begin 是 ENOMEM 的元凶（日志里"转发 socket 已绑"刷屏）。
         //   socket 绑 ANY 一次成功后永久复用；偶发 ENOMEM 会随瞬时压力缓解而自愈，重建只会更糟。
@@ -1462,13 +1467,29 @@ void forceUplinkRetry() {
   connectUplink(effSta, effPass, lastUpCh, upBssid);   // 带上已知信道 + BSSID 直连，绕开 NO_AP_FOUND，且不再全信道扫描打断射频
   logf("[CP] 立即重连上级 WiFi：SSID=\"%s\" 密码长度=%u\n", effSta.c_str(), (unsigned)effPass.length());
 }
+// ★ AP 信道选标准 1/6/11 并尽量远离上级信道（纯函数，setup/看门狗/心跳共用）。
+// 根因：上级落在 4 这类「非标重叠信道」时，如果热点跟随钉到 4，电脑↔ESP32 这段空口
+// 会同时和周围 1、6 信道的 AP 互相重叠干扰 → 实测 ping 970ms 平均、50% 丢包，DNS 发包
+// 也跟着 ENOMEM。官方 XDFWeb 固件把 AP 固定标准信道 6 正是避开此坑；这里取与上级
+// 间隔最大的标准信道，比固定 6 更稳。AP/STA 异信道由 ESP32 硬件分时复用，代价远小于同频干扰。
+int pickApChannel(int upCh) {
+  static const int standard[3] = { 1, 6, 11 };
+  int best = 6, bestGap = -1;
+  for (int i = 0; i < 3; i++) {
+    int d = standard[i] > upCh ? standard[i] - upCh : upCh - standard[i];
+    if (upCh <= 0) d = (standard[i] == 6) ? 99 : 50;   // 没扫到上级：默认 6
+    if (d > bestGap) { bestGap = d; best = standard[i]; }
+  }
+  return best;
+}
+
 // AP 存活看门狗：AP 被停且超过阈值仍未自行恢复 → 重新拉起热点（在 core1 心跳里调用）。
 // 只重建 AP 接口，不重启整机、不动 STA 连接（避开旧版整机重启看门狗踩过的坑）。
 void apWatchdog() {
   if (!apStopSeen) return;                       // 没收到 AP_STOP，或已被 AP_START 清除
   if (millis() - apStopAt < AP_RECOVER_MS) return; // 给正常信道切换留恢复窗口
   apStopSeen = false; apStopAt = 0;              // 单次触发，避免反复 softAP
-  int ch = lastUpCh > 0 ? lastUpCh : 1;          // 钉回已知上级信道，不盲扫
+  int ch = pickApChannel(lastUpCh);              // 标准信道避让，与 setup 一致
   bool ok = WiFi.softAP(effAp.c_str(), nullptr, ch);
   if (ok && hasUplink) WiFi.AP.enableNAPT(true);
   logf("[CP] AP 看门狗：热点已重新拉起 SSID=%s 信道=%d 结果=%s\n",
@@ -1504,8 +1525,8 @@ void uplinkTick() {
   }
   if (now) {
     int r = WiFi.RSSI();
-    logf("[CP] 心跳：上级 WiFi 正常 | 信号=%d dBm | 可用内存=%u KB | 上级信道=%d(热点自动跟随)%s\n",
-         r, (unsigned)(ESP.getFreeHeap() / 1024), WiFi.channel(),
+    logf("[CP] 心跳：上级 WiFi 正常 | 信号=%d dBm | 可用内存=%u KB | 上级信道=%d/热点信道=%d(标准信道避让)%s\n",
+         r, (unsigned)(ESP.getFreeHeap() / 1024), WiFi.channel(), pickApChannel(WiFi.channel()),
          r < -75 ? "（偏弱：建议把板子挪近路由器或换个少人用的信道，可显著降低延迟/丢包）" : "");
   }
   else if (effSta.length()) {
@@ -1679,12 +1700,12 @@ void setup() {
        upCh ? "" : "（未扫到，按默认信道起 AP，STA 持续重试）");
 
   WiFi.softAPConfig(apIP, apIP, netMask, IPAddress(0, 0, 0, 0), apIP);
-  // 热点信道钉死到「扫描到的上级信道」——这是本机验证过热点稳定的写法。
-  // 曾试过 channel=0 让 IDF 自动跟随，但配合国家码调用会扰乱 softAP 信道配置导致热点消失，已回退。
-  if (upCh > 0) WiFi.softAP(effAp.c_str(), nullptr, upCh);
-  else          WiFi.softAP(effAp.c_str(), nullptr, 1);   // 没扫到上级也钉 1，绝不留 0 自动
-  logf("[CP] 热点已启动 SSID=\"%s\" 信道=%d | AP IP=%s\n",
-       effAp.c_str(), upCh > 0 ? upCh : 1, WiFi.softAPIP().toString().c_str());
+  // ★ 热点固定标准信道 1/6/11，不再跟随上级到 4/5/9 这类重叠信道（卡顿根因，见 pickApChannel）。
+  //   曾试过 channel=0 让 IDF 自动跟随，但配合国家码调用会扰乱 softAP 信道配置导致热点消失，已回退。
+  int apCh = pickApChannel(upCh);
+  WiFi.softAP(effAp.c_str(), nullptr, apCh);
+  logf("[CP] 热点已启动 SSID=\"%s\" 信道=%d（上级信道=%d，标准信道避让）| AP IP=%s\n",
+       effAp.c_str(), apCh, upCh, WiFi.softAPIP().toString().c_str());
 
   if (effSta.length() > 0) {
     // 非阻塞：发起 STA 连接后立刻继续，连接结果由 onStaGotIp 事件检测到后开 NAPT。
