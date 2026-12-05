@@ -109,6 +109,10 @@ struct DnsPend {
 };
 DnsPend dnsPend[DNS_PEND_MAX];
 uint16_t dnsTxSeq = 1;
+// ★ 上级发包冷却：三路全失败连续 N 次说明 lwIP pbuf 池被打干，暂停转发一小段时间
+//   让池子恢复，期间查询本地回 NXDOMAIN。避免「失败→客户端重发→更失败」的死亡螺旋。
+uint32_t dnsSendCoolUntil = 0;
+uint8_t  dnsSendFailStreak = 0;
 
 // ---- DNS 应答缓存：后台服务（steam/epic/google 等）反复查同样域名，缓存命中本地秒回 ----
 // 目的：大幅减少转发到上级的查询量，避免 8 槽被打满 → 新查询被丢 → 客户端干等超时 → 「非常卡」。
@@ -1298,10 +1302,11 @@ void dnsTask(void* /*arg*/) {
     dnsPend[i].active = false;
   }
   // 3) 客户端查询：未放行＝本地劫持；放行后＝白/黑名单过滤 / 转发
-  // ★ 每轮最多 4 个查询（原 12）：单轮少占 core0，把 CPU 让给 NAPT/lwIP 数据转发。
-  //   配合末尾 delay(1)，良性让核；DNS 是请求/应答短包，4 个/轮已足够（官方固件每轮仅 1 个）。
+  // ★ 每轮只处理 1 个查询——严格对齐官方固件。之前 4 个/轮 × 三路并发 = 单轮 12 个 UDP 包，
+  //   delay(1) 下相当于每秒上千包突发，把 lwIP pbuf 池打干（errno=12），NAPT 转发一起饿死。
+  //   官方每轮 1 个（3 包/轮），配合客户端播种/缓存，弹窗和上网都不受影响。
   static char host[DNS_HOST_MAX];
-  for (int loop = 0; loop < 4; loop++) {
+  for (int loop = 0; loop < 1; loop++) {
     int len = dnsIn.parsePacket();
     if (len <= 0) break;
     IPAddress who = dnsIn.remoteIP();
@@ -1366,6 +1371,13 @@ void dnsTask(void* /*arg*/) {
         continue;
       }
     }
+    // ★ 上级发包冷却期：池子刚被打干时暂停转发，本地回 NXDOMAIN 让客户端退避。
+    //   只挡「需要转发」的查询，本地劫持/白黑名单/缓存应答全部不受影响。
+    if (millis() < dnsSendCoolUntil) {
+      int rn = buildNxDomain(q, qend, resp, (int)sizeof(resp));
+      if (rn > 0) sendDnsToClient(who, port, resp, rn);
+      continue;
+    }
     int slot = -1;
     for (int i = 0; i < DNS_PEND_MAX; i++) if (!dnsPend[i].active) { slot = i; break; }
     // 槽满：覆盖「最早发出」的那个（而非静默丢弃新查询——丢弃会让客户端干等超时重传）
@@ -1396,26 +1408,32 @@ void dnsTask(void* /*arg*/) {
         dnsOut.write(fwd, fn);
         if (dnsOut.endPacket()) sentOk++;
       }
-      if (sentOk == 0) {
+      if (sentOk > 0) {
+        dnsSendFailStreak = 0;   // 任一路上级发包成功：pbuf 池还健康，取消冷却
+        dnsSendCoolUntil = 0;
+      } else {
         // 三路全失败才释放槽（单路失败无所谓，其他路可能成功回包）
         uint32_t t = millis();
-        if (t - lastSendErrLog > 3000)
-          logf("[CP] !! DNS 三路上级全部发送失败 | STA状态=%d IP=%s GW=%s errno=%d\n",
-               (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
-               errno);
-        lastSendErrLog = t;
         // ★ 抑制重试风暴：上级全失败时若直接丢包，Windows 会以毫秒间隔疯狂重发同一域名，
         //   把 lwIP pbuf 池打干（errno=12），连 NAPT 转发的 ping 都被拖到 1 秒级/50% 丢包。
         //   本地回一条 NXDOMAIN（无权威记录、不会被长期缓存），客户端几秒后自然重试，链路得以喘息。
         int nx = buildNxDomain(q, qend, resp, (int)sizeof(resp));
         if (nx > 0) sendDnsToClient(who, port, resp, nx);
         dnsPend[slot].active = false;
+        // 连续全失败 → 冷却逐级加长（1s → 2s → 上限 5s），让 pbuf 池恢复；任何一次成功立即清零。
+        if (++dnsSendFailStreak >= 2)
+          dnsSendCoolUntil = millis() + (dnsSendFailStreak > 5 ? 5000UL : (uint32_t)dnsSendFailStreak * 1000UL);
+        if (t - lastSendErrLog > 3000)
+          logf("[CP] !! DNS 三路上级发包失败 | errno=%d IP=%s 连续=%u 冷却=%u ms\n",
+               errno, WiFi.localIP().toString().c_str(), (unsigned)dnsSendFailStreak,
+               (unsigned)(dnsSendCoolUntil > t ? dnsSendCoolUntil - t : 0));
+        lastSendErrLog = t;
         // ★ 不再重建 socket：反复 stop/begin 是 ENOMEM 的元凶（日志里"转发 socket 已绑"刷屏）。
         //   socket 绑 ANY 一次成功后永久复用；偶发 ENOMEM 会随瞬时压力缓解而自愈，重建只会更糟。
       }
     }
   }
-    delay(1);   // 任务内让出 CPU：单轮最多处理 12+12 个包，避免长时间霸占 core 0
+    delay(1);   // 任务内让出 CPU：现在每轮最多 1 个查询 + 3 路回包，严格对齐官方节奏
   }
 }
 
