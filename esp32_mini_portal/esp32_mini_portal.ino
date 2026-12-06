@@ -97,9 +97,11 @@ int dnsUpCount = 0, dnsUpIdx = 0;
 uint32_t lastSendErrLog = 0;
 bool dnsUpBound = false;  // 转发 socket 是否已 begin 一次（绑 ANY:49152，成功后永不重建）
 
-// 并发在途查询表：不再「一次只留一个」，浏览器一次发 A/AAAA/多域名不会被丢
+// 并发在途查询表：事务号高 4 位编码槽位（slot<<12），所以上限正好 16，用满无冲突。
+// 后台服务洪水时 8 槽常被打满 → 覆盖最老查询 → 那台客户端干等 1.5s 超时重发，恶性循环。
+// 提到 16 槽（仅多 ~1KB 静态内存，heap 170KB 空闲完全够），大幅减少覆盖。
 #define DNS_HOST_MAX 128   // 域名缓冲上限；所有 DNS 热路径共用，零堆分配
-#define DNS_PEND_MAX 8
+#define DNS_PEND_MAX 16
 struct DnsPend {
   bool active = false;
   IPAddress who;
@@ -113,11 +115,18 @@ uint16_t dnsTxSeq = 1;
 //   让池子恢复，期间查询本地回 NXDOMAIN。避免「失败→客户端重发→更失败」的死亡螺旋。
 uint32_t dnsSendCoolUntil = 0;
 uint8_t  dnsSendFailStreak = 0;
+// ★  fastest-upstream：竞速的 3 路里，记住真正先回包的那一个。后续查询优先单发这一路
+//   （1 个包而非 3 个），大幅降低 lwIP pbuf 压力；只有它连续失败才退回三路重新探测。
+//   只在 dnsTask(core0) 内读写，无需临界区。
+IPAddress dnsFastUp(0, 0, 0, 0);
+uint8_t  dnsFastMiss = 0;
 
 // ---- DNS 应答缓存：后台服务（steam/epic/google 等）反复查同样域名，缓存命中本地秒回 ----
 // 目的：大幅减少转发到上级的查询量，避免 8 槽被打满 → 新查询被丢 → 客户端干等超时 → 「非常卡」。
-#define DNS_CACHE_MAX 48
-#define DNS_CACHE_TTL 120000UL   // 缓存 2 分钟（够覆盖后台风暴，又不至于 IP 变更失效）
+#define DNS_CACHE_MAX 96
+#define DNS_CACHE_TTL 300000UL   // 缓存 5 分钟：后台服务反复查同样域名时本地秒回，转发量降一个数量级。
+                                 // 5 分钟足够覆盖 DNS 洪水，又短于多数 CDN IP 变更周期。
+                                 // 注意：本地劫持（未放行）那是另一条路径，TTL 仍 5s，不受此项影响。
 struct DnsCacheEntry {
   char host[DNS_HOST_MAX];
   uint32_t ip = 0;        // a.b.c.d 顺序组合的 4 字节整数（0 = 空）
@@ -1293,12 +1302,25 @@ void dnsTask(void* /*arg*/) {
       if (aip) dnsCachePut(dnsPend[slot].host, aip);
     }
     dnsPend[slot].active = false;
+    // 记住这一路的上级 DNS 真正回了包（dnsOut 就是发往 3 路的那个 socket，remoteIP 即应答源）。
+    // 下次查询优先只发它，省掉往不通的公网 DNS 白扔包。
+    IPAddress answered = dnsOut.remoteIP();
+    if ((uint32_t)answered && answered != dnsFastUp) {
+      dnsFastUp = answered; dnsFastMiss = 0;
+      logf("[CP] DNS 首选上游锁定 %s（该路实测回包，后续单发降负载）\n", answered.toString().c_str());
+    }
     if (!proved) { proved = true; logf("[CP] DNS 转发实测成功\n"); }
   }
   // 2) 超时清理（竞速已大幅降低超时概率，这里只做兜底；不再主动轮换）
   uint32_t now = millis();
   for (int i = 0; i < DNS_PEND_MAX; i++) {
     if (!dnsPend[i].active || now - dnsPend[i].sent <= 1500) continue;
+    // 单发锁定的上游若"发包成功但一直无应答"（上级 DNS 静默丢包），sendto 不会报错，
+    // 只能靠这里超时发现：连续 3 次超时也清掉锁定，退回三路重新探测。
+    if ((uint32_t)dnsFastUp && ++dnsFastMiss >= 3) {
+      dnsFastUp = IPAddress(0, 0, 0, 0); dnsFastMiss = 0;
+      logf("[CP] DNS 首选上游连续无应答，已退回三路竞速重新探测\n");
+    }
     dnsPend[i].active = false;
   }
   // 3) 客户端查询：未放行＝本地劫持；放行后＝白/黑名单过滤 / 转发
@@ -1399,8 +1421,14 @@ void dnsTask(void* /*arg*/) {
       // 在临界区内把候选拷到本地，避免 core1 的 initUpstreamDns() 并发改写导致 torn read
       IPAddress race[3]; int raceN = 0;
       portENTER_CRITICAL(&dnsUpMux);
-      int nc = dnsUpCount < 3 ? dnsUpCount : 3;
-      for (int u = 0; u < nc; u++) race[raceN++] = dnsUp[u];
+      if ((uint32_t)dnsFastUp && dnsFastMiss < 3) {
+        // 已锁定实测可达的上级：单发这一路（1 包），不再往不通的公网 DNS 白扔 2 个包。
+        // 连续 3 次发包失败（下方 dnsFastMiss）则清掉锁定，退回三路重新探测。
+        race[raceN++] = dnsFastUp;
+      } else {
+        int nc = dnsUpCount < 3 ? dnsUpCount : 3;
+        for (int u = 0; u < nc; u++) race[raceN++] = dnsUp[u];
+      }
       portEXIT_CRITICAL(&dnsUpMux);
       int sentOk = 0;
       for (int u = 0; u < raceN; u++) {
@@ -1411,9 +1439,15 @@ void dnsTask(void* /*arg*/) {
       if (sentOk > 0) {
         dnsSendFailStreak = 0;   // 任一路上级发包成功：pbuf 池还健康，取消冷却
         dnsSendCoolUntil = 0;
+        dnsFastMiss = 0;         // 锁定的上游发包正常，保持单发
       } else {
-        // 三路全失败才释放槽（单路失败无所谓，其他路可能成功回包）
+        // 三路/单路全失败才释放槽（单路失败无所谓，其他路可能成功回包）
         uint32_t t = millis();
+        // 锁定的上游连发 3 次都失败 → 清掉锁定，下次退回三路竞速重新探测可用上游
+        if ((uint32_t)dnsFastUp && ++dnsFastMiss >= 3) {
+          dnsFastUp = IPAddress(0, 0, 0, 0); dnsFastMiss = 0;
+          logf("[CP] DNS 首选上游发包连续失败，已退回三路竞速重新探测\n");
+        }
         // ★ 抑制重试风暴：上级全失败时若直接丢包，Windows 会以毫秒间隔疯狂重发同一域名，
         //   把 lwIP pbuf 池打干（errno=12），连 NAPT 转发的 ping 都被拖到 1 秒级/50% 丢包。
         //   本地回一条 NXDOMAIN（无权威记录、不会被长期缓存），客户端几秒后自然重试，链路得以喘息。
