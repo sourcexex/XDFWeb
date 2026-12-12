@@ -290,6 +290,10 @@ String serialLine;
 uint8_t lastDisconnectReason = 0;
 char    lastDisconnectName[40] = "无";
 uint32_t lastDisconnectMs = 0;     // 最近一次断开的时间戳（配网时用于「确定失败」提前结束）
+// 断连诊断计数：区分「认证失败(密码/路由器踢)」与「beacon timeout(射频被挤/信号弱)」
+uint32_t totalDisconnectCount = 0;   // 累计 STA 断连次数（诊断"莫名断掉"）
+uint32_t beaconTimeoutCount = 0;     // 其中 reason 200 (BEACON_TIMEOUT) 次数
+uint32_t apStopCount = 0;            // AP 被驱动停止次数（诊断"热点消失"）
 
 // 配网尝试状态：密码错 / 连不上都【不落盘】，只有真正连上才算配好
 String  attemptSsid, attemptPass;
@@ -429,6 +433,8 @@ void onStaDisconnected(arduino_event_id_t ev, arduino_event_info_t info) {
   uint8_t r = info.wifi_sta_disconnected.reason;
   lastDisconnectReason = r;
   lastDisconnectMs = millis();
+  totalDisconnectCount++;
+  if (r == 200) beaconTimeoutCount++;   // 上级 beacon 超时：射频被 AP 挤占或信号太弱，非密码问题
   const char* nm = WiFi.disconnectReasonName((wifi_err_reason_t)r);
   strncpy(lastDisconnectName, (nm && *nm) ? nm : "UNKNOWN", sizeof(lastDisconnectName) - 1);
   lastDisconnectName[sizeof(lastDisconnectName) - 1] = 0;
@@ -486,7 +492,9 @@ void onApStart(arduino_event_id_t ev, arduino_event_info_t info) {
 void onApStop(arduino_event_id_t ev, arduino_event_info_t info) {
   if (ev != ARDUINO_EVENT_WIFI_AP_STOP) return;
   if (!apStopSeen) { apStopSeen = true; apStopAt = millis(); }
-  logf("[CP] !! 收到 AP_STOP（热点被停），启动 %u 秒恢复看门狗\n", (unsigned)(AP_RECOVER_MS/1000));
+  apStopCount++;
+  logf("[CP] !! 收到 AP_STOP（热点被停，累计 %u 次），启动 %u 秒恢复看门狗\n",
+       (unsigned)apStopCount, (unsigned)(AP_RECOVER_MS/1000));
 }
 
 // AP 客户端上下线：首页显示「已连接 N 台设备」，也证明 AP 还活着（没掉）
@@ -1535,7 +1543,9 @@ void apWatchdog() {
   if (millis() - apStopAt < AP_RECOVER_MS) return; // 给正常信道切换留恢复窗口
   apStopSeen = false; apStopAt = 0;              // 单次触发，避免反复 softAP
   int ch = pickApChannel(lastUpCh);              // 同信道跟随上级，与 setup 一致
-  bool ok = WiFi.softAP(effAp.c_str(), nullptr, ch);
+  // 第5参 max_connection=4，对齐官方 XDF_AP_MAX_CONN：单射频 AP+STA 下，AP 每多挂一个
+  // 客户端就多一份 beacon/省电轮询/射频时分开销，默认 10 会显著拉高 ping 抖动并诱发断连。
+  bool ok = WiFi.softAP(effAp.c_str(), nullptr, ch, 0, 4);
   if (ok && hasUplink) WiFi.AP.enableNAPT(true);
   logf("[CP] AP 看门狗：热点已重新拉起 SSID=%s 信道=%d 结果=%s\n",
        effAp.c_str(), ch, ok ? "成功" : "失败(将再等下一次 AP_STOP)");
@@ -1570,9 +1580,16 @@ void uplinkTick() {
   }
   if (now) {
     int r = WiFi.RSSI();
-    logf("[CP] 心跳：上级 WiFi 正常 | 信号=%d dBm | 可用内存=%u KB | 上级信道=%d/热点信道=%d(同信道)%s\n",
+    // 断连诊断：把累计断连/beacon超时/AP停止次数 + 实际客户端数 + DNS冷却状态一次带出。
+    // 下次"莫名断掉/卡"直接看这几个数：beaconTimeout 涨=射频被挤/信号弱；AP停止涨=驱动停 AP；
+    // 客户端数>2=多余设备抢射频；DNS冷却中=上级发包失败。
+    logf("[CP] 心跳：上级正常 | 信号=%d dBm | 内存=%u KB | 信道=%d/%d | AP客户端=%u(上限4) | "
+         "断连累计=%u(beacon超时=%u) | AP停止=%u | DNS冷却=%s%s\n",
          r, (unsigned)(ESP.getFreeHeap() / 1024), WiFi.channel(), pickApChannel(WiFi.channel()),
-         r < -75 ? "（偏弱：建议把板子挪近路由器或换个少人用的信道，可显著降低延迟/丢包）" : "");
+         (unsigned)WiFi.softAPgetStationNum(), (unsigned)totalDisconnectCount,
+         (unsigned)beaconTimeoutCount, (unsigned)apStopCount,
+         (millis() < dnsSendCoolUntil) ? "是" : "否",
+         r < -75 ? "（信号偏弱，建议挪近路由器）" : "");
   }
   else if (effSta.length()) {
     if (uplinkRetryAt)
@@ -1751,7 +1768,9 @@ void setup() {
   // ★ 热点跟随上级信道（单射频 AP_STA 必须同信道；异信道实测 ping 从 970ms 恶化到 2159ms）。
   //   曾试过 channel=0 让 IDF 自动跟随，但配合国家码调用会扰乱 softAP 信道配置导致热点消失，已回退。
   int apCh = pickApChannel(upCh);
-  WiFi.softAP(effAp.c_str(), nullptr, apCh);
+  // max_connection=4（对齐官方）：单射频下限制 AP 客户端数，减少 beacon/时分抢占，
+  // 实测与已验证弹窗/信道/功率逻辑无关，纯粹降低射频与 lwIP 负载。
+  WiFi.softAP(effAp.c_str(), nullptr, apCh, 0, 4);
   logf("[CP] 热点已启动 SSID=\"%s\" 信道=%d（上级信道=%d，同信道跟随）| AP IP=%s\n",
        effAp.c_str(), apCh, upCh, WiFi.softAPIP().toString().c_str());
 
