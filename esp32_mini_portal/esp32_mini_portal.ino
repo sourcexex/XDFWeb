@@ -86,6 +86,13 @@ const byte DNS_PORT = 53;
 IPAddress apIP(192, 168, 4, 1), netMask(255, 255, 255, 0);
 WebServer web(80);
 
+// ★ AP 信道策略（根治"热点经常断"）：
+//   auto(默认)=softAP channel 0，让 IDF 统一管理 AP/STA 同信道，STA 重连不再触发
+//   "手动固定 vs 驱动自动跟随"打架 → 不再停 AP/踢客户端。翻车历史是国家码调用所致，
+//   该调用已移除。若个别机型 auto 起不来，串口发 APCH=fixed 切回手动跟随（无需重烧）。
+//   串口 APCH 查询当前策略。
+bool apAutoChannel = true;
+
 // 全生命周期唯一 DNS 服务：dnsIn 固定绑 192.168.4.1:53，绝不 stop/start。
 WiFiUDP   dnsIn, dnsOut;
 bool hasUplink = false, unlocked = false, proved = false;
@@ -1535,6 +1542,16 @@ void forceUplinkRetry() {
 int pickApChannel(int upCh) {
   return upCh > 0 ? upCh : 6;   // 同信道跟随；扫不到上级才用默认 6
 }
+// 读取 AP 接口【实际运行】的信道（不是代码里 we think 配置的信道）。
+// 单射频 AP_STA 下驱动会在 STA 连接/重连时把 AP 信道拖着走、且不一定发 AP_STOP 事件，
+// 所以配置值与真实值可能不一致——这正是"热点莫名断"却抓不到 AP_STOP 的盲区。
+// 官方排障文档明确要求用 esp_wifi_get_config(WIFI_IF_AP) 读运行时真实值。
+int apRuntimeChannel() {
+  wifi_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  if (esp_wifi_get_config(WIFI_IF_AP, &cfg) == 0) return cfg.ap.channel;
+  return -1;
+}
 
 // AP 存活看门狗：AP 被停且超过阈值仍未自行恢复 → 重新拉起热点（在 core1 心跳里调用）。
 // 只重建 AP 接口，不重启整机、不动 STA 连接（避开旧版整机重启看门狗踩过的坑）。
@@ -1542,13 +1559,17 @@ void apWatchdog() {
   if (!apStopSeen) return;                       // 没收到 AP_STOP，或已被 AP_START 清除
   if (millis() - apStopAt < AP_RECOVER_MS) return; // 给正常信道切换留恢复窗口
   apStopSeen = false; apStopAt = 0;              // 单次触发，避免反复 softAP
-  int ch = pickApChannel(lastUpCh);              // 同信道跟随上级，与 setup 一致
+  int ch = apAutoChannel ? 0 : pickApChannel(lastUpCh);  // auto=IDF 自动跟随，fixed=手动同信道
   // 第5参 max_connection=4，对齐官方 XDF_AP_MAX_CONN：单射频 AP+STA 下，AP 每多挂一个
   // 客户端就多一份 beacon/省电轮询/射频时分开销，默认 10 会显著拉高 ping 抖动并诱发断连。
   bool ok = WiFi.softAP(effAp.c_str(), nullptr, ch, 0, 4);
   if (ok && hasUplink) WiFi.AP.enableNAPT(true);
-  logf("[CP] AP 看门狗：热点已重新拉起 SSID=%s 信道=%d 结果=%s\n",
-       effAp.c_str(), ch, ok ? "成功" : "失败(将再等下一次 AP_STOP)");
+  if (apAutoChannel)
+    logf("[CP] AP 看门狗：热点已重新拉起 SSID=%s 信道=自动跟随(0) 结果=%s\n",
+         effAp.c_str(), ok ? "成功" : "失败(将再等下一次 AP_STOP)");
+  else
+    logf("[CP] AP 看门狗：热点已重新拉起 SSID=%s 信道=%d 结果=%s\n",
+         effAp.c_str(), pickApChannel(lastUpCh), ok ? "成功" : "失败(将再等下一次 AP_STOP)");
 }
 
 void uplinkTick() {
@@ -1583,12 +1604,18 @@ void uplinkTick() {
     // 断连诊断：把累计断连/beacon超时/AP停止次数 + 实际客户端数 + DNS冷却状态一次带出。
     // 下次"莫名断掉/卡"直接看这几个数：beaconTimeout 涨=射频被挤/信号弱；AP停止涨=驱动停 AP；
     // 客户端数>2=多余设备抢射频；DNS冷却中=上级发包失败。
-    logf("[CP] 心跳：上级正常 | 信号=%d dBm | 内存=%u KB | 信道=%d/%d | AP客户端=%u(上限4) | "
-         "断连累计=%u(beacon超时=%u) | AP停止=%u | DNS冷却=%s%s\n",
-         r, (unsigned)(ESP.getFreeHeap() / 1024), WiFi.channel(), pickApChannel(WiFi.channel()),
+    int apCh = apRuntimeChannel();       // AP 真实运行信道（调试关键：不能用配置值代替）
+    int staCh = WiFi.channel();
+    // 信道漂移检测：单射频 AP_STA 下，STA 重连会把 AP 拖到别的信道，
+    // 已关联客户端会被强制踢掉——这就是"热点经常断"，且往往不发 AP_STOP 事件。
+    bool drift = (apCh > 0 && staCh > 0 && apCh != staCh);
+    logf("[CP] 心跳：上级正常 | 信号=%d dBm | 内存=%u KB | 信道 STA=%d/AP实际=%d | AP客户端=%u(上限4) | "
+         "断连累计=%u(beacon超时=%u) | AP停止=%u | DNS冷却=%s%s%s\n",
+         r, (unsigned)(ESP.getFreeHeap() / 1024), staCh, apCh,
          (unsigned)WiFi.softAPgetStationNum(), (unsigned)totalDisconnectCount,
          (unsigned)beaconTimeoutCount, (unsigned)apStopCount,
          (millis() < dnsSendCoolUntil) ? "是" : "否",
+         drift ? " | ★信道漂移(AP被拖走,客户端会被踢)" : "",
          r < -75 ? "（信号偏弱，建议挪近路由器）" : "");
   }
   else if (effSta.length()) {
@@ -1636,6 +1663,16 @@ void runCommand(String line) {
     logf("[CFG] OK 上级密码=%u 位\n", (unsigned)effPass.length()); forceUplinkRetry();
   } else if (line == "RETRY") {
     forceUplinkRetry();
+  } else if (line == "APCH=auto" || line == "APCH=fixed" || line == "APCH") {
+    if (line == "APCH") {
+      logf("[CFG] AP 信道策略=%s（当前 AP 实际信道=%d）\n",
+           apAutoChannel ? "自动跟随(0)" : "手动固定", apRuntimeChannel());
+    } else {
+      apAutoChannel = (line == "APCH=auto");
+      logf("[CFG] AP 信道策略已切为 %s，下次 AP 重启/看门狗恢复时生效；"
+           "当前 AP 实际信道=%d（要立即生效请重启板子）\n",
+           apAutoChannel ? "自动跟随(0)" : "手动固定", apRuntimeChannel());
+    }
   } else if (line == "SHOW" || line == "WIFI") {
     logf("[CFG] URL=%s | 模式=%s | 放行=%s | 屏蔽=%s | AP=%s | STA=%s | 来源=%s\n",
          effUrl.c_str(), modeName(effMode).c_str(),
@@ -1767,12 +1804,18 @@ void setup() {
   WiFi.softAPConfig(apIP, apIP, netMask, IPAddress(0, 0, 0, 0), apIP);
   // ★ 热点跟随上级信道（单射频 AP_STA 必须同信道；异信道实测 ping 从 970ms 恶化到 2159ms）。
   //   曾试过 channel=0 让 IDF 自动跟随，但配合国家码调用会扰乱 softAP 信道配置导致热点消失，已回退。
-  int apCh = pickApChannel(upCh);
-  // max_connection=4（对齐官方）：单射频下限制 AP 客户端数，减少 beacon/时分抢占，
-  // 实测与已验证弹窗/信道/功率逻辑无关，纯粹降低射频与 lwIP 负载。
+  // ★ channel=0（auto）：让 IDF 统一决定 AP 信道并自动跟随 STA。手动钉死信道时，
+  //   STA 每次重连驱动都会停 AP→切信道→起 AP，已连客户端被强制踢掉（"热点经常断"根因）。
+  //   fixed 模式保留为回滚开关（串口 APCH=fixed）。国家码调用已移除，不会再触发历史翻车。
+  int apCh = apAutoChannel ? 0 : pickApChannel(upCh);
+  // max_connection=4（对齐官方）：单射频下限制 AP 客户端数，减少 beacon/时分抢占。
   WiFi.softAP(effAp.c_str(), nullptr, apCh, 0, 4);
-  logf("[CP] 热点已启动 SSID=\"%s\" 信道=%d（上级信道=%d，同信道跟随）| AP IP=%s\n",
-       effAp.c_str(), apCh, upCh, WiFi.softAPIP().toString().c_str());
+  if (apAutoChannel)
+    logf("[CP] 热点已启动 SSID=\"%s\" 信道=自动跟随(0)（上级信道=%d）| AP IP=%s\n",
+         effAp.c_str(), upCh, WiFi.softAPIP().toString().c_str());
+  else
+    logf("[CP] 热点已启动 SSID=\"%s\" 信道=%d（上级信道=%d）| AP IP=%s\n",
+         effAp.c_str(), pickApChannel(upCh), upCh, WiFi.softAPIP().toString().c_str());
 
   if (effSta.length() > 0) {
     // 非阻塞：发起 STA 连接后立刻继续，连接结果由 onStaGotIp 事件检测到后开 NAPT。
