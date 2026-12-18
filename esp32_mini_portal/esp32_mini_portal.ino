@@ -1,9 +1,20 @@
 /*
  * 极简 WiFi 门户 v2 —— 完全重写版
  * =============================================================
- * 环境：Arduino-ESP32 Core 3.x（用到 WiFi.AP.enableNAPT，2.x 无此 API）
+ * 环境：Arduino-ESP32 Core 3.x（IDF 5.5；用到 esp_wifi_internal_reg_rxcb / tx）
  *
- * 参考文档（本轮重写依据，已联网核对）：
+ * ★ 架构（v3，L2 透明桥 + MAC-NAT，彻底绕开软件 NAPT）：
+ *   经典 ESP32 单射频做 AP_STA + 软件 NAPT，每个包都要过两遍 WiFi + 完整 IP/conntrack
+ *   转发，延迟抖动和偶发断连是架构天花板，调 DNS/功率/信道无法根治。
+ *   本版把数据面下沉到 L2：STA 只保持与上级路由器的链路，客户端 IP/网关/出口全部来自
+ *   上级 DHCP；ESP32 在上级同网段占一个管理 IP（网关段 .254）跑门户和 DNS 拦截，
+ *   放行后的包只在 L2 层改写 MAC 从 STA 发出 / 从 AP 送回，不进 IP 层、不做 NAPT。
+ *   即「名义上网络从 ESP32 过，实际流量直奔上级」。
+ *   ■ 双态：STA 未连 = 配网态(192.168.4.1 + AP DHCP + socket DNS，保证能配网)；
+ *           STA 已连 = 桥接态(停 AP DHCP + 同网段门户 IP + IDF rxcb L2 转发)。
+ *   ■ 串口 APCH=auto/fixed 可调 AP 信道策略；旧 NAPT 版备份在 esp32_mini_portal_napt_backup.ino。
+ *
+ * 参考文档（早期版本依据）：
  *  - ESP32 Captive Portal + AsyncWebServer 经典做法（foxblock/esp-captive-portal）：
  *    用 DNSServer 把所有 DNS 答成 AP IP，触发各系统 CNA 弹窗；但对我们而言
  *    Core 3.x 的 DNSServer.stop() 停不干净，所以下面改用自己的 WiFiUDP DNS 服务。
@@ -47,7 +58,7 @@
  */
 
 #if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
-#error "本程序需要 Arduino-ESP32 Core 3.x（WiFi.AP.enableNAPT）。请在开发板管理器里升级到 3.x。"
+#error "本程序需要 Arduino-ESP32 Core 3.x（IDF 5.5 的 L2 rxcb API）。请在开发板管理器里升级到 3.x。"
 #endif
 
 #include <WiFi.h>
@@ -55,7 +66,15 @@
 #include <WiFiUdp.h>          // 官方文件名 WiFiUdp.h；写 WiFiUDP.h 在 Linux/Mac 找不到
 #include <Preferences.h>      // NVS：网页配置断电不丢
 #include <Esp.h>              // ESP.restart()
-#include <esp_wifi.h>         // esp_wifi_set_ampdu_* / set_bandwidth / set_ps：ESP32 中继降延迟旋钮
+#include <esp_wifi.h>         // esp_wifi_set_ps / set_bandwidth：ESP32 中继旋钮
+#include <esp_netif.h>        // esp_netif_receive / dhcps_stop / set_ip_info：L2 桥投递与配网态切换
+// ★ L2 透明桥所用 IDF 内部 API（已核对本机 IDF 5.5 libnet80211.a 符号 + 反汇编确认签名）：
+//   wifi_rxcb_t 为 3 参数 (void *buf, uint16_t len, void *eb)，收到的是 802.3 Ethernet 帧。
+extern "C" {
+  typedef esp_err_t (*wifi_rxcb_t)(void *buf, uint16_t len, void *eb);
+  esp_err_t esp_wifi_internal_reg_rxcb(wifi_interface_t ifx, wifi_rxcb_t fn);
+  int esp_wifi_internal_tx(wifi_interface_t wifi_if, void *buf, uint16_t len);
+}
 #include <stdarg.h>           // logf 用的 va_list
 #include <string.h>
 #include <errno.h>            // DNS 发送失败时打印 errno，便于区分「无路由」与「内存不足」
@@ -428,6 +447,9 @@ const char* wifiReasonHint(const char* name) {
 void initUpstreamDns();
 void bindUpstream();
 void connectUplink(const String& ssid, const String& pass, int knownCh, const uint8_t* bssid = nullptr); // 前向声明（默认参数只写这里）
+extern volatile bool bridgeActive;
+void bridgeEnter();          // STA 拿到 IP → 切入 L2 透明桥（关闭 AP DHCP / NAPT，注册 rxcb）
+void bridgeLeave();          // STA 断开 → 退回配网态（192.168.4.1 + AP DHCP + socket DNS）
 void uplinkLog(const char* tag);
 void handleWifiResult();                 // 配网结果页：连上才算配好，密码错直接报错不落盘
 void handleWifiForce();                  // 配网失败仍要保存此配置（后台持续重试）
@@ -446,6 +468,7 @@ void onStaDisconnected(arduino_event_id_t ev, arduino_event_info_t info) {
   strncpy(lastDisconnectName, (nm && *nm) ? nm : "UNKNOWN", sizeof(lastDisconnectName) - 1);
   lastDisconnectName[sizeof(lastDisconnectName) - 1] = 0;
   hasUplink = false;   // 同步门户首页「上行」状态
+  bridgeLeave();       // 退回配网态（注销 rxcb、恢复 192.168.4.1 + AP DHCP）
   logf("[CP] STA 断开原因：%u - %s | %s\n", r, lastDisconnectName, wifiReasonHint(lastDisconnectName));
   // 连续认证失败保护：出现确定的认证/连接失败，累计计数；达到上限就停掉自动重连，
   // 避免「执意保存错误密码」后驱动层每轮重连反复打断 AP 信标（否则又变「热点又没了」）。
@@ -471,29 +494,26 @@ void onStaDisconnected(arduino_event_id_t ev, arduino_event_info_t info) {
   }
 }
 
-// STA 拿到 IP：事件驱动开 NAPT（取代在 uplinkTick 轮询开 NAPT，反应更快、不会漏）
+// STA 拿到 IP：事件驱动切入 L2 透明桥（不再开软件 NAPT）
 void onStaGotIp(arduino_event_id_t ev, arduino_event_info_t info) {
   if (ev != ARDUINO_EVENT_WIFI_STA_GOT_IP) return;
   hasUplink = true;
-  bool naptOk = WiFi.AP.enableNAPT(true);
   initUpstreamDns();
-  // 注意：不在这里 bindUpstream()。dnsOut 只在 dnsTask(core0) 内 begin 一次；
-  // 从事件回调（core1）重建会 stop() 掉 core0 正在用的 socket，导致转发全失败。
   lastUpCh = WiFi.channel();   // 记下成功信道，重连时直连、不再全信道扫描打断射频
   consecAuthFail = 0;   // 连上了，清零「连续认证失败」计数
   uplinkRetryAt = 0;    // 连上了，取消退避重试
-  logf("[CP] STA 已获 IP %s | NAPT %s | 上级 DNS 候选 %d 个\n",
-       WiFi.localIP().toString().c_str(), naptOk ? "已开" : "开启失败!", dnsUpCount);
+  bridgeEnter();        // 停 AP DHCP、设同网段门户 IP、挂 rxcb，数据面不再过 IP/NAPT
+  logf("[CP] STA 已获 IP %s | 上级 DNS 候选 %d 个\n",
+       WiFi.localIP().toString().c_str(), dnsUpCount);
   uplinkLog("上级 WiFi 恢复连接");
 }
 
-// AP 重启（信道自动跟随 STA 变化时驱动会重启 AP）：必须重新挂 NAPT，否则放行后上不了网。
-// 这是 martin-ger/esp32_nat_router 里 "Re-enable NAPT on every AP start" 的 Arduino 对应实现。
+// AP 重启（信道自动跟随 STA 变化时驱动会重启 AP）：桥接态需重新确认管理 IP 与 DHCP 关闭
 void onApStart(arduino_event_id_t ev, arduino_event_info_t info) {
   if (ev != ARDUINO_EVENT_WIFI_AP_START) return;
   apStopSeen = false; apStopAt = 0;   // AP 已恢复，撤销看门狗
-  logf("[CP] 热点已(重新)启动，重新启用 NAPT\n");
-  if (hasUplink) WiFi.AP.enableNAPT(true);
+  logf("[CP] 热点已(重新)启动\n");
+  if (hasUplink && !bridgeActive) bridgeEnter();
 }
 // AP 被停（信道切换/驱动异常）：记时，交给 apWatchdog() 判断是否需要重新拉起。
 void onApStop(arduino_event_id_t ev, arduino_event_info_t info) {
@@ -726,6 +746,301 @@ int buildLocalReply(const uint8_t* q, int qend, uint16_t qtype,
   return k;
 }
 
+// ============================================================
+// L2 透明桥 + MAC-NAT（架构重写：彻底绕开软件 NAPT）
+// ============================================================
+// 客户端连 ESP32 热点，但 IP/网关/公网出口全部来自上级路由器 DHCP；放行后的包
+// 只在 L2 层改写 MAC 从 STA 发出、从 AP 送回，不进 IP 层、不做 NAPT/conntrack。
+// ESP32 在上级同网段占一个管理 IP（网关段 .254）跑门户 + DNS 拦截，
+// 所以「名义上从 ESP32 过，实际流量直奔上级」。
+// 双态：
+//   STA 未连 = 配网态：AP DHCP 192.168.4.1 + socket DNS（沿用原逻辑，保证能配网）
+//   STA 已连 = 桥接态：停 AP DHCP、AP IP 设为同网段 .254、注册 rxcb、DNS 下沉到 L2
+// ============================================================
+volatile bool bridgeActive = false;
+static uint8_t staMac[6] = {0};
+static esp_netif_t* l2StaNetif = nullptr;
+static esp_netif_t* l2ApNetif  = nullptr;
+static uint32_t l2PktAp = 0, l2PktSta = 0, l2PktLocal = 0, l2PktDrop = 0;
+
+#define L2_NAT_MAX 8
+struct L2NatEntry { uint32_t ip; uint8_t mac[6]; uint32_t seq; bool used; };
+static L2NatEntry l2Nat[L2_NAT_MAX];
+static uint32_t l2NatSeq = 0;
+static portMUX_TYPE l2NatMux = portMUX_INITIALIZER_UNLOCKED;
+
+static inline uint16_t l2Rd16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static inline uint32_t l2Rd32(const uint8_t* p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static inline uint32_t l2Ip4(const uint8_t a, const uint8_t b, const uint8_t c, const uint8_t d) {
+  return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)c << 8) | d;
+}
+uint16_t l2Csum16(const uint8_t* p, int n) {
+  uint32_t s = 0;
+  for (int i = 0; i < n; i += 2) s += ((uint32_t)p[i] << 8) | (i + 1 < n ? p[i + 1] : 0);
+  while (s >> 16) s = (s & 0xFFFF) + (s >> 16);
+  return (uint16_t)~s;
+}
+void l2NatReset() {
+  portENTER_CRITICAL(&l2NatMux);
+  memset(l2Nat, 0, sizeof(l2Nat));
+  l2NatSeq = 0;
+  portEXIT_CRITICAL(&l2NatMux);
+}
+void l2NatLearn(uint32_t ip, const uint8_t* mac) {
+  if (!ip || ip == 0xFFFFFFFFUL) return;
+  portENTER_CRITICAL(&l2NatMux);
+  int slot = -1, oldest = 0;
+  for (int i = 0; i < L2_NAT_MAX; i++) {
+    if (l2Nat[i].used && l2Nat[i].ip == ip) { slot = i; break; }
+    if (!l2Nat[i].used && slot < 0) slot = i;
+    if (l2Nat[i].used && l2Nat[i].seq < l2Nat[oldest].seq) oldest = i;
+  }
+  if (slot < 0) slot = oldest;
+  l2Nat[slot].ip = ip;
+  memcpy(l2Nat[slot].mac, mac, 6);
+  l2Nat[slot].seq = ++l2NatSeq;
+  l2Nat[slot].used = true;
+  portEXIT_CRITICAL(&l2NatMux);
+}
+bool l2NatFind(uint32_t ip, uint8_t* mac) {
+  if (!ip) return false;
+  bool hit = false;
+  portENTER_CRITICAL(&l2NatMux);
+  for (int i = 0; i < L2_NAT_MAX; i++)
+    if (l2Nat[i].used && l2Nat[i].ip == ip) { memcpy(mac, l2Nat[i].mac, 6); hit = true; break; }
+  portEXIT_CRITICAL(&l2NatMux);
+  return hit;
+}
+// DHCP Discover/Request 置广播标志：STA MAC 已被统一改写，上级 DHCP 若按 chaddr
+// 单播回复会被 WiFi 硬件过滤；置位后上级广播回复可穿过桥到达正确客户端。
+bool l2DhcpSetBroadcast(uint8_t* f, int len) {
+  const int eh = 14;
+  if (len < eh + 20 + 8 + 240 || f[eh + 9] != 17) return false;
+  if (l2Rd16(f + eh + 20) != 68 || l2Rd16(f + eh + 22) != 67) return false;
+  uint8_t* dhcp = f + eh + 28;
+  if (dhcp[0] != 1 || dhcp[1] != 1) return false;                 // BOOTREQUEST
+  if (dhcp[236] != 0x63 || dhcp[237] != 0x82 || dhcp[238] != 0x53 || dhcp[239] != 0x35) return false;
+  uint8_t type = dhcp[242];
+  if (type != 1 && type != 3) return false;                       // Discover / Request
+  dhcp[10] |= 0x80;                                               // flags broadcast bit
+  f[eh + 26] = 0; f[eh + 27] = 0;                                 // UDP checksum = 0
+  return true;
+}
+// 从客户端 DNS query 的 802.3 帧直接构造完整应答帧，从 AP 侧发回；
+// ansIp4 != nullptr → A 记录指向门户，nx=true → NXDOMAIN
+int l2BuildDnsReply(const uint8_t* qf, int qlen, uint8_t* out, int outCap,
+                    const uint8_t* ansIp4, bool nx) {
+  const int eh = 14;
+  if (qlen < eh + 20 + 8 + 12 || outCap < 600) return 0;
+  int ihl = (qf[eh] & 0x0F) * 4;
+  if (ihl < 20 || qlen < eh + ihl + 8 + 12) return 0;
+  const uint8_t* qip  = qf + eh;
+  const uint8_t* qudp = qf + eh + ihl;
+  const uint8_t* qdns = qudp + 8;
+  int qdnsLen = qlen - (int)(qdns - qf);
+  char host[DNS_HOST_MAX];
+  int qend = dnsQuestionC(qdns, qdnsLen, host, sizeof(host));
+  if (qend <= 0) return 0;
+  uint8_t dnsResp[560];
+  int rn = nx ? buildNxDomain(qdns, qend, dnsResp, (int)sizeof(dnsResp))
+              : buildLocalReply(qdns, qend, dnsQType(qdns, qend),
+                  IPAddress(ansIp4[0], ansIp4[1], ansIp4[2], ansIp4[3]),
+                  dnsResp, (int)sizeof(dnsResp));
+  if (rn <= 0) return 0;
+  int ipLen = 20 + 8 + rn;
+  int total = eh + ipLen;
+  if (total > outCap) return 0;
+  memcpy(out, qf + 6, 6);        // dst = 客户端 MAC
+  memcpy(out + 6, qf, 6);        // src = 上级网关 MAC
+  out[12] = 0x08; out[13] = 0x00;
+  memcpy(out + eh, qip, 20);
+  out[eh] = 0x45; out[eh + 1] = 0;
+  out[eh + 2] = (uint8_t)(ipLen >> 8); out[eh + 3] = (uint8_t)ipLen;
+  out[eh + 4] = 0; out[eh + 5] = 0;
+  out[eh + 6] = 0; out[eh + 7] = 0;
+  out[eh + 8] = 64;              // TTL
+  out[eh + 9] = 17;              // UDP
+  out[eh + 10] = 0; out[eh + 11] = 0;
+  memcpy(out + eh + 12, qip + 16, 4);   // src = 原 dst（客户端以为的 DNS）
+  memcpy(out + eh + 16, qip + 12, 4);   // dst = 客户端 IP
+  uint16_t ipcs = l2Csum16(out + eh, 20);
+  out[eh + 10] = (uint8_t)(ipcs >> 8); out[eh + 11] = (uint8_t)ipcs;
+  uint8_t* udp = out + eh + 20;
+  udp[0] = qudp[2]; udp[1] = qudp[3];   // src port = 53
+  udp[2] = qudp[0]; udp[3] = qudp[1];   // dst port = 客户端端口
+  int ulen = 8 + rn;
+  udp[4] = (uint8_t)(ulen >> 8); udp[5] = (uint8_t)ulen;
+  udp[6] = 0; udp[7] = 0;               // IPv4 UDP checksum 允许为 0
+  memcpy(udp + 8, dnsResp, rn);
+  return total;
+}
+
+// AP 侧收包（客户端 → 上级 / 门户）
+esp_err_t onApRx(void *buf, uint16_t len, void *eb) {
+  if (!bridgeActive || len < 14) return ESP_OK;
+  uint8_t* f = (uint8_t*)buf;
+  uint16_t et = l2Rd16(f + 12);
+  l2PktAp++;
+  if (et == 0x0806 && len >= 14 + 28) {                     // ARP
+    if (l2Rd16(f + 20) == 1) l2NatLearn(l2Rd32(f + 28), f + 22);
+    memcpy(f, staMac, 6);
+    esp_wifi_internal_tx(WIFI_IF_STA, f, len); l2PktSta++;
+    return ESP_OK;
+  }
+  if (et != 0x0800 || len < 14 + 20) { l2PktDrop++; return ESP_OK; }
+  int ihl = (f[14] & 0x0F) * 4;
+  if (ihl < 20 || len < 14 + ihl) { l2PktDrop++; return ESP_OK; }
+  uint8_t* ip = f + 14;
+  uint32_t srcIp = l2Rd32(ip + 12);
+  uint8_t myIp[4] = { apIP[0], apIP[1], apIP[2], apIP[3] };
+  if (memcmp(ip + 16, myIp, 4) == 0) {
+    // 目的就是本板门户（HTTP 80 / 探测端点）→ 直接投给 lwIP，由 WebServer 从 AP 回复
+    if (l2ApNetif) { esp_netif_receive(l2ApNetif, buf, len, eb); l2PktLocal++; }
+    return ESP_OK;
+  }
+  int uoff = 14 + ihl;
+  if (ip[9] == 17 && len >= uoff + 8 + 12) {
+    uint16_t sp = l2Rd16(f + uoff), dp = l2Rd16(f + uoff + 2);
+    if (sp == 68 && dp == 67) l2DhcpSetBroadcast(f, len);
+    if (dp == 53 && (f[uoff + 8 + 2] & 0x80) == 0) {         // 标准 DNS query
+      const uint8_t* qdns = f + uoff + 8;
+      char host[DNS_HOST_MAX];
+      int qend = dnsQuestionC(qdns, len - (int)(qdns - f), host, sizeof(host));
+      if (qend > 0) {
+        uint8_t act = dnsActionC(host, unlocked, effMode);
+        if (act == DNS_FORWARD && !isProbeHostC(host)) {
+          bool hijack = false;
+          portENTER_CRITICAL(&seedMux);
+          SeedClient* sc = seedEnsure((uint32_t)srcIp);
+          if (sc) hijack = seedShouldHijack(sc->seeded, sc->qcount, sc->firstMs, millis(), seedWild);
+          portEXIT_CRITICAL(&seedMux);
+          if (hijack) act = DNS_LOCAL;
+        }
+        if (act != DNS_FORWARD) {
+          static uint8_t rep[600];
+          int rn = l2BuildDnsReply(f, len, rep, (int)sizeof(rep),
+                                   act == DNS_LOCAL ? myIp : nullptr, act == DNS_DENY);
+          if (rn > 0) { esp_wifi_internal_tx(WIFI_IF_AP, rep, rn); l2PktLocal++; }
+          return ESP_OK;   // 本地处置，不往上级泄查询
+        }
+      }
+    }
+  }
+  l2NatLearn(srcIp, f + 6);
+  memcpy(f, staMac, 6);                // 所有客户端在上级只表现为一个 MAC
+  esp_wifi_internal_tx(WIFI_IF_STA, f, len); l2PktSta++;
+  return ESP_OK;
+}
+
+// STA 侧收包（上级 → 客户端 / ESP32 自己）
+esp_err_t onStaRx(void *buf, uint16_t len, void *eb) {
+  if (!bridgeActive || len < 14) return ESP_OK;
+  uint8_t* f = (uint8_t*)buf;
+  uint16_t et = l2Rd16(f + 12);
+  bool bcast = (f[0] == 0xFF && f[1] == 0xFF && f[2] == 0xFF &&
+                f[3] == 0xFF && f[4] == 0xFF && f[5] == 0xFF);
+  l2PktSta++;
+  if (et == 0x0806 && len >= 14 + 28) {
+    if (l2Rd16(f + 20) == 1) l2NatLearn(l2Rd32(f + 28), f + 22);
+    uint8_t cmac[6];
+    if (l2NatFind(l2Rd32(f + 38), cmac)) {
+      memcpy(f, cmac, 6);
+      esp_wifi_internal_tx(WIFI_IF_AP, f, len); l2PktAp++;
+    } else if (bcast) {
+      esp_wifi_internal_tx(WIFI_IF_AP, f, len); l2PktAp++;
+    }
+    return ESP_OK;
+  }
+  if (et != 0x0800 || len < 14 + 20) {
+    if (bcast && l2StaNetif) esp_netif_receive(l2StaNetif, buf, len, eb);
+    return ESP_OK;
+  }
+  int ihl = (f[14] & 0x0F) * 4;
+  if (ihl < 20 || len < 14 + ihl) { l2PktDrop++; return ESP_OK; }
+  uint8_t* ip = f + 14;
+  uint8_t myIp[4] = { apIP[0], apIP[1], apIP[2], apIP[3] };
+  uint32_t dstIp = l2Rd32(ip + 16);
+  if (memcmp(ip + 16, myIp, 4) == 0) {
+    // 发给本板管理 IP 的包（正常情况下 WebServer 走 AP netif，这里仅兜底）
+    if (l2ApNetif) { esp_netif_receive(l2ApNetif, buf, len, eb); l2PktLocal++; }
+    return ESP_OK;
+  }
+  uint8_t cmac[6];
+  if (l2NatFind(dstIp, cmac)) {
+    memcpy(f, cmac, 6);
+    esp_wifi_internal_tx(WIFI_IF_AP, f, len); l2PktAp++;
+    return ESP_OK;
+  }
+  // 广播/组播：先转发到 AP（内部会拷贝 buffer，不释放 eb），再投给 STA lwIP 维持 DHCP
+  if (bcast || dstIp == 0xFFFFFFFFUL || (ip[16] & 0xF0) == 0xE0) {
+    esp_wifi_internal_tx(WIFI_IF_AP, f, len); l2PktAp++;
+    if (l2StaNetif) esp_netif_receive(l2StaNetif, buf, len, eb);
+    return ESP_OK;
+  }
+  // STA 自己 DHCP 的广播/单播回应（目的 MAC 是 staMac）
+  if (l2StaNetif && !memcmp(f, staMac, 6)) {
+    esp_netif_receive(l2StaNetif, buf, len, eb); l2PktLocal++;
+    return ESP_OK;
+  }
+  l2PktDrop++;
+  return ESP_OK;
+}
+
+void bridgeEnter() {
+  if (bridgeActive || WiFi.status() != WL_CONNECTED) return;
+  IPAddress lip = WiFi.localIP(), gw = WiFi.gatewayIP(), mask = WiFi.subnetMask();
+  if (!gw[0] || !lip[0]) { logf("[CP] L2桥：无上级 IP/网关，暂不启用\n"); return; }
+  l2StaNetif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  l2ApNetif  = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+  if (!l2StaNetif || !l2ApNetif) { logf("[CP] L2桥：netif 句柄缺失，暂不启用\n"); return; }
+  esp_wifi_get_mac(WIFI_IF_STA, staMac);
+  // 在上级同网段挑一个管理 IP（网关段 .254，与 STA 自身 IP 冲突则用 .253）
+  uint8_t host = 254;
+  if (lip[0] == gw[0] && lip[1] == gw[1] && lip[2] == gw[2] && lip[3] == host) host = 253;
+  apIP = IPAddress(gw[0], gw[1], gw[2], host);
+  esp_err_t e = esp_netif_dhcps_stop(l2ApNetif);
+  if (e && e != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED)
+    logf("[CP] L2桥：停 AP DHCP 返回 %d\n", (int)e);
+  esp_netif_ip_info_t info;
+  memset(&info, 0, sizeof(info));
+  info.ip.addr      = l2Ip4(gw[0], gw[1], gw[2], host);
+  info.gw.addr      = l2Ip4(gw[0], gw[1], gw[2], gw[3]);
+  info.netmask.addr = l2Ip4(mask[0], mask[1], mask[2], mask[3]);
+  esp_netif_set_ip_info(l2ApNetif, &info);
+  l2NatReset();
+  seedResetAll();
+  esp_wifi_internal_reg_rxcb(WIFI_IF_AP,  onApRx);
+  esp_wifi_internal_reg_rxcb(WIFI_IF_STA, onStaRx);
+  bridgeActive = true;
+  logf("[CP] ★ L2 透明桥已启用（无 NAPT）| 门户=http://%s | 上级网关=%s | STA MAC=%02x:%02x:%02x:%02x:%02x:%02x\n",
+       apIP.toString().c_str(), gw.toString().c_str(),
+       staMac[0], staMac[1], staMac[2], staMac[3], staMac[4], staMac[5]);
+}
+void bridgeLeave() {
+  if (!bridgeActive) return;
+  bridgeActive = false;
+  esp_wifi_internal_reg_rxcb(WIFI_IF_AP,  nullptr);
+  esp_wifi_internal_reg_rxcb(WIFI_IF_STA, nullptr);
+  l2NatReset();
+  apIP = IPAddress(192, 168, 4, 1);
+  if (l2ApNetif) {
+    esp_netif_ip_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.ip.addr = l2Ip4(192, 168, 4, 1);
+    info.gw.addr = info.ip.addr;
+    info.netmask.addr = l2Ip4(255, 255, 255, 0);
+    esp_netif_set_ip_info(l2ApNetif, &info);
+    esp_err_t e = esp_netif_dhcps_start(l2ApNetif);
+    if (e && e != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED)
+      logf("[CP] L2桥：恢复 AP DHCP 返回 %d\n", (int)e);
+  }
+  logf("[CP] 已退回配网态：AP=%s + DHCP（桥接包 AP=%u STA=%u 本地=%u 丢弃=%u）\n",
+       apIP.toString().c_str(), (unsigned)l2PktAp, (unsigned)l2PktSta,
+       (unsigned)l2PktLocal, (unsigned)l2PktDrop);
+}
+
 // ---------- NVS 读写 ----------
 void loadConfig() {
   prefs.begin("portal", false);
@@ -820,32 +1135,78 @@ String modeName(int m) {
   return F("模式A · 开放全部外网");
 }
 
-// 首页：热点已连接 + 三个按钮
+// 首页：游戏启动器风格（左上问候 / 右上齿轮 / 右下按钮），背景纯内联 SVG，零额外请求
 void handleRoot() {
   // 客户端真的打开了门户 → 结束播种（转入正常转发），并顺手学习它的探测域名 Host
   seedMarkVisited(web.client().remoteIP());
-  String b;
-  b += F("<div class=\"card\"><h1>热点已连接</h1>");
-  b += F("<p style=\"color:#94a3b8;margin:4px 0 0\">欢迎使用本设备提供的 WiFi 网络。</p>");
-  b += F("<p>上行网络：<span class=\"st ");
-  b += hasUplink ? F("ok\">已连接") : F("no\">未连接");
-  b += F("</span> &nbsp; 当前模式：<b>"); b += modeName(effMode); b += F("</b></p>");
-  b += F("<p>已连接设备：<b>"); b += String(WiFi.softAPgetStationNum()); b += F("</b> 台</p>");
-  b += F("<div class=\"btns\">");
-  b += F("<a class=\"btn\" href=\"/go\">跳转指定网页</a>");
-  b += F("<a class=\"btn sec\" href=\"/config\">设置</a>");
-  b += F("<a class=\"btn sec\" href=\"/logs\">日志</a>");
-  b += F("</div></div>");
-  if (!hasUplink) {
-    b += F("<div class=\"card\"><p style=\"margin:0;color:#fca5a5;font-size:14px\">"
-           "当前未配置上级 WiFi，点击「设置」→「扫描附近 WiFi」配网后，"
-           "「跳转指定网页」才能正常打开网站。</p></div>");
-  }
-  b += F("<div class=\"s\">设备热点名：<b>"); b += htmlEscape(effAp); b += F("</b><br>");
-  b += F("目标网址："); b += htmlEscape(effUrl);
-  b += F("<br>配网/改设置不用重烧，浏览器打开 http://192.168.4.1/config 即可。</div>");
+  String s = F("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
+    "<title>通往外部世界</title><style>"
+    "*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}"
+    "body{background:#0b0d1b;color:#eef1ff;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",\"PingFang SC\",\"Microsoft YaHei\",sans-serif}"
+    ".bg{position:fixed;inset:0;width:100%;height:100%;z-index:0}"
+    ".ui{position:relative;z-index:1;height:100%;display:flex;flex-direction:column;justify-content:space-between;padding:clamp(24px,5vw,56px)}"
+    ".top{display:flex;justify-content:space-between;align-items:flex-start}"
+    ".eyebrow{font-size:11px;letter-spacing:.28em;color:#9aa4d4;opacity:.75;margin:0 0 10px}"
+    ".greet{font-size:clamp(38px,7vw,68px);font-weight:500;letter-spacing:.04em;margin:0;line-height:1.1}"
+    ".sub{margin:12px 0 0;font-size:13px;color:#9aa4d4;letter-spacing:.06em}"
+    ".gear{position:relative}"
+    ".gbtn{width:38px;height:38px;border:1px solid rgba(255,255,255,.16);border-radius:50%;background:rgba(255,255,255,.05);color:#dfe4ff;display:flex;align-items:center;justify-content:center;cursor:pointer}"
+    ".gbtn:hover{background:rgba(255,255,255,.12)}"
+    ".menu{display:none;position:absolute;right:0;top:46px;min-width:112px;background:rgba(16,19,38,.94);border:1px solid rgba(255,255,255,.14);border-radius:10px;padding:6px}"
+    ".menu.on{display:block}.menu a{display:block;padding:9px 12px;color:#e4e8ff;text-decoration:none;font-size:13px;border-radius:6px}"
+    ".menu a:hover{background:rgba(255,255,255,.09)}"
+    ".bottom{display:flex;justify-content:space-between;align-items:flex-end;gap:16px}"
+    ".meta{font-size:11px;color:#8d97c8;opacity:.7;letter-spacing:.05em;line-height:1.8}"
+    ".enter{min-width:220px;height:56px;padding:0 30px;border:1px solid rgba(190,205,255,.42);border-radius:10px;background:rgba(122,144,255,.14);color:#f2f5ff;font-size:16px;font-weight:500;letter-spacing:.12em;cursor:pointer;transition:background .2s,transform .2s}"
+    ".enter:hover{background:rgba(138,160,255,.28);transform:translateY(-2px)}"
+    ".curtain{display:none;position:fixed;inset:0;z-index:9;background:rgba(8,10,24,.94);align-items:center;justify-content:center;flex-direction:column}"
+    ".curtain.on{display:flex}.curtain p{font-size:clamp(22px,4vw,32px);letter-spacing:.16em;font-weight:500}"
+    ".bar{width:120px;height:2px;background:rgba(255,255,255,.16);margin-top:22px;overflow:hidden;border-radius:2px}"
+    ".bar i{display:block;width:45%;height:100%;background:#a8b8ff;animation:glide 1.1s ease-in-out infinite}"
+    "@keyframes glide{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}"
+    "</style></head><body>");
+  // 内联矢量背景：深空 + 传送门光环 + 远山剪影 + 星点，约 1KB，无图片请求、不拖累加载
+  s += F("<svg class=\"bg\" viewBox=\"0 0 1440 900\" preserveAspectRatio=\"xMidYMid slice\" aria-hidden=\"true\">"
+    "<defs><radialGradient id=\"g\" cx=\"72%\" cy=\"48%\" r=\"55%\">"
+    "<stop offset=\"0\" stop-color=\"#2a2f68\"/><stop offset=\"0.5\" stop-color=\"#151838\"/><stop offset=\"1\" stop-color=\"#0b0d1b\"/>"
+    "</radialGradient><radialGradient id=\"p\" cx=\"50%\" cy=\"50%\" r=\"50%\">"
+    "<stop offset=\"0\" stop-color=\"#c7d2ff\" stop-opacity=\"0.55\"/><stop offset=\"0.45\" stop-color=\"#7d8dff\" stop-opacity=\"0.22\"/><stop offset=\"1\" stop-color=\"#4b56b8\" stop-opacity=\"0\"/>"
+    "</radialGradient></defs>"
+    "<rect width=\"1440\" height=\"900\" fill=\"url(#g)\"/>"
+    "<circle cx=\"1040\" cy=\"430\" r=\"300\" fill=\"url(#p)\"/>"
+    "<circle cx=\"1040\" cy=\"430\" r=\"168\" fill=\"none\" stroke=\"#b9c6ff\" stroke-opacity=\"0.32\" stroke-width=\"1\"/>"
+    "<circle cx=\"1040\" cy=\"430\" r=\"196\" fill=\"none\" stroke=\"#b9c6ff\" stroke-opacity=\"0.14\" stroke-width=\"1\" stroke-dasharray=\"4 10\"/>"
+    "<circle cx=\"1040\" cy=\"430\" r=\"228\" fill=\"none\" stroke=\"#b9c6ff\" stroke-opacity=\"0.08\" stroke-width=\"1\"/>"
+    "<path d=\"M0 760 L220 690 L430 745 L680 650 L900 720 L1160 640 L1440 730 L1440 900 L0 900 Z\" fill=\"#0c0e22\" fill-opacity=\"0.85\"/>"
+    "<path d=\"M0 820 L300 770 L620 815 L960 745 L1240 800 L1440 770 L1440 900 L0 900 Z\" fill=\"#080a18\"/>"
+    "<g fill=\"#e6ebff\" fill-opacity=\"0.55\"><circle cx=\"180\" cy=\"140\" r=\"1.3\"/><circle cx=\"360\" cy=\"90\" r=\"1\"/><circle cx=\"520\" cy=\"230\" r=\"1.5\"/><circle cx=\"760\" cy=\"120\" r=\"1\"/><circle cx=\"1260\" cy=\"180\" r=\"1.4\"/><circle cx=\"1330\" cy=\"330\" r=\"1\"/><circle cx=\"90\" cy=\"380\" r=\"1.1\"/><circle cx=\"680\" cy=\"390\" r=\"1\"/></g>"
+    "</svg>");
+  s += F("<div class=\"ui\"><div class=\"top\"><div>"
+         "<p class=\"eyebrow\">WELCOME, TRAVELER</p>"
+         "<h1 class=\"greet\" id=\"greet\">你好</h1>"
+         "<p class=\"sub\">外界已近在咫尺</p>"
+         "</div><div class=\"gear\">"
+         "<button class=\"gbtn\" type=\"button\" id=\"gb\" aria-label=\"设置\">"
+         "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+         "<circle cx=\"12\" cy=\"12\" r=\"3.2\"/>"
+         "<path d=\"M19.4 15a1.6 1.6 0 0 0 .32 1.77l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.6 1.6 0 0 0-1.77-.32 1.6 1.6 0 0 0-.97 1.47V21a2 2 0 1 1-4 0v-.06a1.6 1.6 0 0 0-.97-1.47 1.6 1.6 0 0 0-1.77.32l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.6 1.6 0 0 0 .32-1.77 1.6 1.6 0 0 0-1.47-.97H3a2 2 0 1 1 0-4h.06a1.6 1.6 0 0 0 1.47-.97 1.6 1.6 0 0 0-.32-1.77l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.6 1.6 0 0 0 1.77.32H9a1.6 1.6 0 0 0 .97-1.47V3a2 2 0 1 1 4 0v.06a1.6 1.6 0 0 0 .97 1.47 1.6 1.6 0 0 0 1.77-.32l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.6 1.6 0 0 0-.32 1.77V9a1.6 1.6 0 0 0 1.47.97H21a2 2 0 1 1 0 4h-.06a1.6 1.6 0 0 0-1.47.97z\"/>"
+         "</svg></button>"
+         "<div class=\"menu\" id=\"mn\"><a href=\"/config\">设置</a><a href=\"/logs\">日志</a></div>"
+         "</div></div>"
+         "<div class=\"bottom\"><div class=\"meta\">");
+  s += hasUplink ? F("上级网络 · 已连接<br>") : F("上级网络 · 未连接<br>");
+  s += F("模式 "); s += modeName(effMode); s += F("<br>"); s += htmlEscape(effAp);
+  s += F("</div><button class=\"enter\" type=\"button\" id=\"go\">通往外部世界</button></div></div>"
+         "<div class=\"curtain\" id=\"cv\"><p>正在前往异世界...</p><div class=\"bar\"><i></i></div></div>"
+         "<script>"
+         "var h=new Date().getHours();"
+         "document.getElementById('greet').textContent=h<6?'夜深了':h<11?'早上好':h<14?'中午好':h<18?'下午好':'晚上好';"
+         "document.getElementById('gb').onclick=function(){document.getElementById('mn').classList.toggle('on')};"
+         "document.getElementById('go').onclick=function(){document.getElementById('cv').classList.add('on');setTimeout(function(){location.href='/go'},900)};"
+         "</script></body></html>");
   web.sendHeader("Cache-Control", "no-store");
-  web.send(200, "text/html; charset=utf-8", pageWrap("热点已连接", b));
+  web.send(200, "text/html; charset=utf-8", s);
 }
 
 // 放行 + 302 跳转到目标网址（这一步才真正开始放行）
@@ -1073,17 +1434,17 @@ void handleWifiResult() {
     connectUplink(attemptSsid, attemptPass, attemptSeenCh, upBssid);
   }
 
-  if (ok) {   // ★ 连上才算配好：落盘 + 开 NAPT；重连交给受控直连（不驱动层扫描）
+  if (ok) {   // ★ 连上才算配好：落盘 + 切入 L2 透明桥；重连交给受控直连（不驱动层扫描）
     saveConfig(effUrl, effAp, attemptSsid, attemptPass, effMode, effAllow, effBlock);
     WiFi.setAutoReconnect(false);   // 见文件头说明：驱动层自动重连会全信道扫描挤掉 AP 信标
-    bool naptOk = WiFi.AP.enableNAPT(true);
     hasUplink = true; attemptActive = false;
-    logf("[CFG] 配网成功：SSID=\"%s\" 已保存 | NAPT %s\n", attemptSsid.c_str(),
-         naptOk ? "已开" : "开启失败!");
+    bridgeEnter();
+    logf("[CFG] 配网成功：SSID=\"%s\" 已保存 | L2桥=%s\n", attemptSsid.c_str(),
+         bridgeActive ? "已启用" : "未启用(看日志)");
     String b;
-    b += F("<div class=\"card\"><h1 style=\"color:#22c55e\">✅ 连接成功</h1>");
+    b += F("<div class=\"card\"><h1 style=\"color:#22c55e\">连接成功</h1>");
     b += F("<p>已连上 <b>"); b += htmlEscape(attemptSsid);
-    b += F("</b>，并可以上网（NAPT "); b += naptOk ? F("已开") : F("开启失败，看日志"); b += F("）。</p>");
+    b += F("</b>，可以上网（L2 直通 "); b += bridgeActive ? F("已启用") : F("未启用，看日志"); b += F("）。</p>");
     b += F("<div class=\"btns\"><a class=\"btn\" href=\"/\">返回首页</a>");
     b += F("<a class=\"btn sec\" href=\"/config\">设置</a></div></div>");
     web.sendHeader("Cache-Control", "no-store");
@@ -1293,9 +1654,11 @@ int buildCachedReply(const uint8_t* q, int qend, uint32_t ip, uint8_t* out, int 
 // DNS 任务主体：独立跑在 core 0（不再占用 loop/core1），避免 Web 服务与 DNS 抢核拖慢转发。
 // 借鉴 XDFWeb：同一次查询并发发给前 3 个上级 DNS，谁先回包用谁（消除「超时才切换」的等待）。
 void dnsTask(void* /*arg*/) {
-  // 转发 socket 只在 dnsTask（core0）内 begin/重建，setup/事件回调绝不碰它。
+  // 配网态 socket 保持绑定 192.168.4.1:53 不动；桥接态由 L2 rxcb 直接拦 DNS，
+  // 本任务只休眠，不碰 socket 生命周期（避开历史上 stop/begin 导致 ENOMEM 的坑）。
   bindUpstream();
   for (;;) {
+    if (bridgeActive) { delay(50); continue; }
   // 1) 上级响应：事务号高 4 位＝在途槽位，回送前还原客户端原 ID
   //    三路竞速下，同一个 proxyId 发给多个上级：第一个回的匹配成功并清槽，其余因 active=false 被丢弃。
   for (int loop = 0; loop < 12; loop++) {
@@ -1563,7 +1926,7 @@ void apWatchdog() {
   // 第5参 max_connection=4，对齐官方 XDF_AP_MAX_CONN：单射频 AP+STA 下，AP 每多挂一个
   // 客户端就多一份 beacon/省电轮询/射频时分开销，默认 10 会显著拉高 ping 抖动并诱发断连。
   bool ok = WiFi.softAP(effAp.c_str(), nullptr, ch, 0, 4);
-  if (ok && hasUplink) WiFi.AP.enableNAPT(true);
+  if (ok && hasUplink && !bridgeActive) bridgeEnter();
   if (apAutoChannel)
     logf("[CP] AP 看门狗：热点已重新拉起 SSID=%s 信道=自动跟随(0) 结果=%s\n",
          effAp.c_str(), ok ? "成功" : "失败(将再等下一次 AP_STOP)");
@@ -1592,12 +1955,12 @@ void uplinkTick() {
   if (millis() - lastWifiCheck < 30000) return;   // 30s 一次心跳，绝不做高频动作
   lastWifiCheck = millis();
   bool now = (WiFi.status() == WL_CONNECTED);
-  // NAPT 开关已由 onStaGotIp / onStaDisconnected 事件驱动；这里只在「状态衔接异常」时兜底补一次，
+  // 桥接态由 onStaGotIp / onStaDisconnected 事件驱动；这里只在「状态衔接异常」时兜底补一次，
   // 绝不主动调 WiFi.begin() 重连（AP_STA 单射频下每次重连扫描都会打断 AP 信标 → 热点又没了）。
   if (now && !hasUplink) {
     hasUplink = true;
-    WiFi.AP.enableNAPT(true); initUpstreamDns();
-    logf("[CP] 兜底：检测到已连上但 NAPT 未开，已补开\n");
+    initUpstreamDns(); bridgeEnter();
+    logf("[CP] 兜底：检测到已连上但 L2 桥未启用，已补启\n");
   }
   if (now) {
     int r = WiFi.RSSI();
@@ -1610,9 +1973,13 @@ void uplinkTick() {
     // 已关联客户端会被强制踢掉——这就是"热点经常断"，且往往不发 AP_STOP 事件。
     bool drift = (apCh > 0 && staCh > 0 && apCh != staCh);
     logf("[CP] 心跳：上级正常 | 信号=%d dBm | 内存=%u KB | 信道 STA=%d/AP实际=%d | AP客户端=%u(上限4) | "
+         "数据面=%s(门户=%s,透传AP=%u/STA=%u,本地=%u) | "
          "断连累计=%u(beacon超时=%u) | AP停止=%u | DNS冷却=%s%s%s\n",
          r, (unsigned)(ESP.getFreeHeap() / 1024), staCh, apCh,
-         (unsigned)WiFi.softAPgetStationNum(), (unsigned)totalDisconnectCount,
+         (unsigned)WiFi.softAPgetStationNum(),
+         bridgeActive ? "L2透明桥" : "配网态", apIP.toString().c_str(),
+         (unsigned)l2PktAp, (unsigned)l2PktSta, (unsigned)l2PktLocal,
+         (unsigned)totalDisconnectCount,
          (unsigned)beaconTimeoutCount, (unsigned)apStopCount,
          (millis() < dnsSendCoolUntil) ? "是" : "否",
          drift ? " | ★信道漂移(AP被拖走,客户端会被踢)" : "",
@@ -1824,12 +2191,8 @@ void setup() {
     connectUplink(effSta, effPass, upCh, upBssid);
     logf("[CP] 已发起上级 WiFi 连接（非阻塞，结果看后续日志）\n");
   }
-  hasUplink = false;   // 由 uplinkTick() 真正连上后再置 true 并开 NAPT
-  if (hasUplink) {
-    bool naptOk = WiFi.AP.enableNAPT(true);
-    logf("[CP] NAPT %s（放行后能真上网）\n", naptOk ? "已开" : "开启失败!");
-  }
-  uplinkLog(hasUplink ? "上级 WiFi 已连上" : "上级 WiFi 未连上（热点仍可弹页）");
+  hasUplink = false;   // 由 onStaGotIp 事件置 true 并切入 L2 透明桥
+  uplinkLog("上级 WiFi 未连上（配网态，热点仍可弹页）");
 
   initUpstreamDns();
   if (!dnsIn.begin(apIP, DNS_PORT)) logf("[CP] 致命：DNS 53 端口绑定失败\n");
@@ -1918,7 +2281,8 @@ void setup() {
   logf("[CP] 就绪 | AP=%s | 上行=%s | 模式=%s | TARGET=%s | 配置=%s\n",
        effAp.c_str(), hasUplink ? "OK" : "无", modeName(effMode).c_str(),
        effUrl.c_str(), usingSaved ? "网页" : "出厂");
-  logf("[CP] 浏览器打开 http://192.168.4.1 （首页：热点已连接 + 三按钮）\n");
+  logf("[CP] 浏览器打开 http://%s （启动器首页；右上角齿轮=设置/日志）\n",
+       apIP.toString().c_str());
 }
 
 void loop() {
