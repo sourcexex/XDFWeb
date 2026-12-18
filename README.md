@@ -43,7 +43,8 @@
   "allow": "a.com,b.com",
   "block": "youtube.com,facebook.com",
   "url": "https://example.com/",
-  "fw": "4.0.0-cloud",
+  "fw": "4.1.0",
+  "fwforce": false,
   "fwurl": "https://your.domain/fw.bin"
 }
 ```
@@ -55,13 +56,19 @@
 | `block` | 黑名单（始终优先）；空 = 不屏蔽 |
 | `url` | 放行后跳转目标，云端配置，本地不设置 |
 | `fw` / `fwurl` | 最新固件版本/地址；管理台上传固件后自动发布到 `/fw.bin` |
+| `fwforce` | 强制更新：联网后直接升级并重启；非强制则首页弹窗让用户确认/取消 |
 
 判定顺序：未授权 → 全劫持；已授权 + 探测域名 → 本地应答（保持 CNA 弹窗）；
 命中黑名单 → NXDOMAIN；白名单非空且不在名单 → NXDOMAIN；其余 → 真实转发。
 
 > 白/黑名单是 **DNS 层软限制**：挡不住直连 IP、客户端自带 DoH、已缓存解析。硬隔离请在上级网络做。
 
-### 云端部署
+### 线上实例
+
+- 云控接口：`https://esp32-portal-cloud.yuelunovo.workers.dev/config`
+- 管理台：同域 `/admin?key=<ADMIN_KEY>`（密钥已存为 Worker secret，不在仓库里）
+- 固件下载：同域 `/fw.bin`
+- 设备烧录后用串口 `SET CLOUD=https://esp32-portal-cloud.yuelunovo.workers.dev/config` 写入
 
 `cloudflare-worker.js` 是完整的单文件云控服务（设备配置 + 跳转网址 + 固件 OTA + 管理台）。
 
@@ -69,7 +76,8 @@
 2. 改脚本里的 `ADMIN_KEY` 为随机强密码，贴进 Worker 编辑器部署。
 3. 管理台：`https://<域名>/admin?key=<ADMIN_KEY>`。可授权设备、改跳转网址/名单、
    上传固件并发布、设置全局默认跳转网址、导出备份。
-4. 把 `https://<域名>/config` 通过串口 `SET CLOUD=<url>` 写入设备。
+4. 已有 `wrangler.toml`（KV 已绑定），改完脚本直接 `wrangler deploy` 更新线上实例。
+5. 设备烧录后用串口 `SET CLOUD=<Worker地址>/config` 写入。
 
 接口：`GET /config?dev=ID`（设备拉取）、`GET /fw.bin`（固件下载）、
 `POST /admin/set`、`POST /admin/upload?fw=版本`、`POST /admin/global`、`GET /admin/export`。
@@ -85,9 +93,13 @@
 
 ## OTA
 
-在云端管理台上传 `.bin` 并填版本号，固件自动发布到 `/fw.bin`，设备下次同步出现「升级固件」按钮。
-串口也可 `OTA`（用云端下发地址）或 `OTA=<url>`（临时指定）。升级流程：
-HTTPS 下载 → 校验大小 → 写入 Flash → 重启。期间请勿断电。
+在云端管理台上传 `.bin` 并填版本号，固件自动发布到 `/fw.bin`，设备下次同步开始升级。
+
+- 不勾「强制更新」：联网后首页弹窗，用户点「确认」才升级，点「取消」后同一版本不再提示。
+- 勾「强制更新」：联网后自动升级，完成后立即重启，无需用户操作。
+
+设备每次同步会上报本机固件版本，管理台设备列表可查看。串口也可 `OTA` / `OTA=<url>`。
+升级流程：HTTPS 下载 → 校验大小 → 写入 Flash → 重启。期间请勿断电。
 
 ## 配置与持久化
 

@@ -111,6 +111,9 @@ uint32_t cloudLastSync = 0;                  // 最近一次成功同步的 mill
 String cloudLastError = "";                  // 最近一次同步失败原因（设置页显示）
 String otaUrl = "";                          // 云端下发的最新固件地址（设置页/串口 OTA 用）
 String otaVersion = "";                      // 云端下发的最新固件版本号（关于本设备显示对比）
+String otaSkipVersion = "";                  // 用户取消过的版本（同一版本不再弹窗）
+bool   otaPromptPending = false;             // 非强制升级：首页弹「确认 / 取消」
+uint32_t otaAutoAt = 0;                      // 强制升级：到时在 loop 里直接升级并重启
 // 热路径零分配快照：DNS 任务(core0)只读这里，云控更新(core1)时短暂持锁 memcpy。
 // 避免 core0 在 seedMux 内读 String::c_str() 时与 core1 的 String 写入形成堆锁反转（历史卡死根因）。
 portMUX_TYPE cloudMux = portMUX_INITIALIZER_UNLOCKED;
@@ -1101,10 +1104,11 @@ void loadConfig() {
     cloudBlock = prefs.getString("cblk",  "");
     otaUrl     = prefs.getString("fwu",   "");
     otaVersion = prefs.getString("fwv",   "");
+    otaSkipVersion = prefs.getString("osk", "");
   } else {
     effUrl = TARGET_URL; effAp = AP_SSID; effSta = STA_SSID; effPass = STA_PASS;
     cloudUrl = CLOUD_URL_DEFAULT; cloudAllow = ""; cloudBlock = "";
-    otaUrl = ""; otaVersion = "";
+    otaUrl = ""; otaVersion = ""; otaSkipVersion = "";
   }
   prefs.end();
   if (!effAp.length()) effAp = AP_SSID;
@@ -1133,6 +1137,7 @@ void saveCloudConfig() {
   prefs.putString("cblk",  cloudBlock);
   prefs.putString("fwu",   otaUrl);
   prefs.putString("fwv",   otaVersion);
+  prefs.putString("osk",   otaSkipVersion);
   prefs.end();
 }
 void clearConfig() {
@@ -1142,7 +1147,8 @@ void clearConfig() {
   usingSaved = false;
   effUrl = TARGET_URL; effAp = AP_SSID; effSta = STA_SSID; effPass = STA_PASS;
   cloudUrl = CLOUD_URL_DEFAULT; cloudAllow = ""; cloudBlock = "";
-  otaUrl = ""; otaVersion = "";
+  otaUrl = ""; otaVersion = ""; otaSkipVersion = "";
+  otaPromptPending = false; otaAutoAt = 0;
   publishCloudLists();
 }
 
@@ -1317,7 +1323,18 @@ void handleRoot() {
          "<div class=\"curtain\" id=\"cv\"><p>正在前往异世界...</p><div class=\"bar\"><i></i></div></div>"
          "<div class=\"ov\" id=\"ov\">");
   s += cfgPanel("");
-  s += F("</div><script>"
+  s += F("</div>");
+  if (otaPromptPending) {
+    s += F("<div class=\"ov on\" id=\"ovu\"><div class=\"panel\" style=\"max-width:380px\">"
+           "<div class=\"ph\"><h1>发现新版本</h1></div><div class=\"pb\">"
+           "<div class=\"kv\">固件版本：<b>");
+    s += htmlEscape(otaVersion);
+    s += F("</b></div><div class=\"btns\">"
+           "<form method=\"post\" action=\"/ota\" style=\"display:contents\"><button class=\"btn\" type=\"submit\">确认</button></form>"
+           "<form method=\"post\" action=\"/otaskip\" style=\"display:contents\"><button class=\"btn sec\" type=\"submit\">取消</button></form>"
+           "</div></div></div></div>");
+  }
+  s += F("<script>"
          "var h=new Date().getHours();"
          "document.getElementById('greet').textContent=h<6?'夜深了':h<11?'早上好':h<14?'中午好':h<18?'下午好':'晚上好';"
          "document.getElementById('gb').onclick=function(){window.cfgShow()};"
@@ -1753,10 +1770,11 @@ void cloudSyncNow(bool manual) {
     if (manual) logf("[CLOUD] 上级未连接，跳过同步\n");
     return;
   }
-  // 拼 ?dev=<ID>（地址已带 ? 则用 &）
+  // 拼 ?dev=<ID>&fw=<本机版本>（云端据此显示设备实际固件版本）
   String url = cloudUrl;
   url += (url.indexOf('?') >= 0 ? "&dev=" : "?dev=");
   url += deviceId;
+  url += "&fw="; url += FW_VERSION;
 
   String body;
   int code = -1;
@@ -1789,6 +1807,7 @@ void cloudSyncNow(bool manual) {
   jsonGetString(body, "version", ver);
   jsonGetString(body, "fw",      fw);
   jsonGetString(body, "fwurl",   fwurl);
+  bool fwforce = jsonGetBool(body, "fwforce", false);
 
   bool prevAuth = cloudAuthorized;
   cloudAuthorized = auth;
@@ -1796,8 +1815,22 @@ void cloudSyncNow(bool manual) {
   if (hasBlock) cloudBlock = block;
   if (hasUrl && validUrl(urlNew)) effUrl = urlNew;
   publishCloudLists();
-  if (fw.length()) otaVersion = fw;
+  otaVersion = fw;
   if (fwurl.length() && validUrl(fwurl)) otaUrl = fwurl;
+
+  // OTA 策略：强制 → 排队自动升级并重启；非强制 → 首页弹窗由用户确认/取消
+  otaPromptPending = false;
+  otaAutoAt = 0;
+  if (cloudAuthorized && fw.length() && fw != FW_VERSION &&
+      fwurl.length() && validUrl(fwurl) && otaSkipVersion != fw) {
+    if (fwforce) {
+      otaAutoAt = millis() + 3000;
+      logf("[OTA] 强制更新已排队：%s -> %s\n", FW_VERSION, fw.c_str());
+    } else {
+      otaPromptPending = true;
+      logf("[OTA] 发现新版本 %s，等待用户确认\n", fw.c_str());
+    }
+  }
 
   cloudOnline = true;
   cloudLastSync = millis();
@@ -1806,6 +1839,7 @@ void cloudSyncNow(bool manual) {
   // 授权被撤销 → 立即收回放行（安全：管理员停用设备时马上生效）
   if (prevAuth && !cloudAuthorized && unlocked) {
     unlocked = false; proved = false;
+    otaPromptPending = false; otaAutoAt = 0;
     for (int i = 0; i < DNS_PEND_MAX; i++) dnsPend[i].active = false;
     logf("[CLOUD] 使用权已被云端撤销，已锁回门户\n");
   }
@@ -2568,6 +2602,13 @@ void setup() {
     delay(200);
     otaStart(otaUrl);
   });
+  web.on("/otaskip", HTTP_POST, []() {
+    otaSkipVersion = otaVersion;
+    otaPromptPending = false;
+    saveCloudConfig();
+    web.sendHeader("Location", "/", true);
+    web.send(302, "text/plain", "");
+  });
   web.on("/wifiscan", handleWifiScan);
   web.on("/wifiset", handleWifiSet);
   web.on("/wifisave", HTTP_POST, handleWifiSave);
@@ -2622,6 +2663,11 @@ void loop() {
   if (hasUplink && cloudUrl.length() && (cloudNeedSync || millis() - cloudLastSync >= CLOUD_SYNC_MS)) {
     cloudNeedSync = false;
     cloudSyncNow(false);
+  }
+  // 强制 OTA：同步完成后延迟触发，避免阻塞本次 HTTP 响应
+  if (otaAutoAt && millis() >= otaAutoAt) {
+    otaAutoAt = 0;
+    if (hasUplink && otaUrl.length()) otaStart(otaUrl);
   }
   // ★ 对齐官方固件：handleClient() 非阻塞，没延时 core1 会疯狂空转，
   //   和 lwIP/NAPT 数据转发抢 CPU → 延迟飙升。让出 2ms，吞吐反而更高。

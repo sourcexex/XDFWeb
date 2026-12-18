@@ -1,0 +1,7 @@
+name = "esp32-portal-cloud"
+main = "cloudflare-worker.js"
+compatibility_date = "2026-12-18"
+
+[[kv_namespaces]]
+binding = "DEVICE_KV"
+id = "019b21d695da4a579e4807d46e52486e"

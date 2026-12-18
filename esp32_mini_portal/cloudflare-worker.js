@@ -1,7 +1,7 @@
 /**
  * 云控 Worker：设备配置 + 跳转网址 + 固件 OTA + 管理台
  * 绑定 KV：DEVICE_KV
- * 管理入口：/admin?key=<ADMIN_KEY>
+ * 管理入口：/admin?key=<ADMIN_KEY>（线上密钥用 Worker secret ADMIN_KEY，不写进代码）
  */
 
 const ADMIN_KEY = 'change-me-please';
@@ -78,21 +78,22 @@ export default {
   async fetch(request, env) {
     const u = new URL(request.url);
     const key = u.searchParams.get('key');
-    const admin = key === ADMIN_KEY;
+    const admin = key === (env.ADMIN_KEY || ADMIN_KEY);
 
     // 设备拉配置
     if (u.pathname === '/config') {
       const dev = (u.searchParams.get('dev') || '').trim();
       if (!dev) return j({ error: 'missing dev' }, 400);
       const global = (await getJson(env, 'cfg:global')) || {};
+      const reported = (u.searchParams.get('fw') || '').trim().slice(0, 32);
       let d = await getJson(env, 'dev:' + dev);
       if (!d) {
         d = newDevice(dev, global);
-        await putJson(env, 'dev:' + dev, d);
       } else {
         d.lastSeen = now();
-        await putJson(env, 'dev:' + dev, d);
       }
+      if (reported) d.reportedFw = reported;
+      await putJson(env, 'dev:' + dev, d);
       const fwMeta = await getJson(env, 'fw:current');
       return j({
         authorized: !!d.authorized,
@@ -100,6 +101,7 @@ export default {
         block: d.block || '',
         url: d.url || global.url || '',
         fw: d.fw || fwMeta?.fw || '',
+        fwforce: !!fwMeta?.force,
         fwurl: d.fwurl || (fwMeta ? new URL('/fw.bin', request.url).href : ''),
       });
     }
@@ -163,7 +165,8 @@ export default {
       const buf = await request.arrayBuffer();
       if (!buf.byteLength || buf.byteLength > MAX_FW) return j({ error: 'bad size' }, 400);
       await put(env, 'fw:bin', toBase64(buf));
-      const meta = { fw: ver, size: buf.byteLength, uploadedAt: now() };
+      const force = u.searchParams.get('force') === '1' || u.searchParams.get('force') === 'true';
+      const meta = { fw: ver, size: buf.byteLength, uploadedAt: now(), force };
       await putJson(env, 'fw:current', meta);
       return j({ ok: true, ...meta });
     }
@@ -181,11 +184,11 @@ export default {
 };
 
 function adminHtml(all, fw, global) {
-  const rows = all.map(d => `<tr>
+  const rows = all.map(d => `<tr data-edit="${esc(d.dev)}">
 <td><code>${esc(d.dev)}</code></td><td>${d.authorized ? '✅' : '⛔'}</td>
+<td>${esc(d.reportedFw || '-')}</td>
 <td>${esc(d.url || '-')}</td><td>${esc(d.allow || '-')}</td><td>${esc(d.block || '-')}</td>
-<td>${esc((d.lastSeen || '').slice(5, 16).replace('T', ' '))}</td>
-<td><button data-edit="${esc(d.dev)}">编辑</button></td></tr>`).join('');
+<td>${esc((d.lastSeen || '').slice(5, 16).replace('T', ' '))}</td></tr>`).join('');
   const devicesJson = JSON.stringify(all).replace(/</g, '\\u003c');
 
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -194,7 +197,8 @@ function adminHtml(all, fw, global) {
 h1{font-size:20px;margin:0 0 18px}h2{font-size:15px;margin:0 0 12px;color:#9aa4d4}
 .card{max-width:940px;margin:0 auto 16px;padding:20px;background:rgba(30,36,66,.75);border:1px solid rgba(160,180,255,.18);border-radius:16px}
 table{border-collapse:collapse;width:100%;font-size:12px}th,td{padding:9px;border-bottom:1px solid rgba(255,255,255,.08);text-align:left;word-break:break-all}
-th{color:#9aa4d4;font-weight:500}code{color:#8fd3ff}button,.btn{padding:8px 14px;border:1px solid rgba(160,180,255,.25);border-radius:9px;background:rgba(130,150,255,.18);color:#e6ecff;font-size:13px;cursor:pointer}
+th{color:#9aa4d4;font-weight:500}code{color:#8fd3ff}tr[data-edit]{cursor:pointer}tr[data-edit]:hover{background:rgba(130,150,255,.08)}
+button,.btn{padding:8px 14px;border:1px solid rgba(160,180,255,.25);border-radius:9px;background:rgba(130,150,255,.18);color:#e6ecff;font-size:13px;cursor:pointer}
 button:hover,.btn:hover{background:rgba(130,150,255,.3)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
 label{display:block;font-size:12px;color:#9aa4d4;margin-bottom:5px}
@@ -202,8 +206,8 @@ input{width:100%;padding:10px;border-radius:9px;border:1px solid rgba(160,180,25
 .row{display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin-top:14px}.row>div{flex:1;min-width:150px}
 .m{color:#8ff0dc;font-size:12px;min-width:80px}
 </style></head><body>
-<div class="card"><h1>云控 · ${esc(fw.fw || '未发布固件')}</h1>
-<table><thead><tr><th>设备 ID</th><th>授权</th><th>跳转网址</th><th>白名单</th><th>黑名单</th><th>在线</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">暂无设备</td></tr>'}</tbody></table></div>
+<div class="card"><h1>云控 · ${esc(fw.fw || '未发布固件')}${fw.force ? ' · 强制' : ''}</h1>
+<table><thead><tr><th>设备 ID</th><th>授权</th><th>固件</th><th>跳转网址</th><th>白名单</th><th>黑名单</th><th>在线</th></tr></thead><tbody>${rows || '<tr><td colspan="7">暂无设备</td></tr>'}</tbody></table></div>
 <div class="card"><h2>设备配置</h2><div class="grid">
 <div><label>设备 ID</label><input id="dev"></div>
 <div><label>授权</label><input id="authorized" placeholder="true / false"></div>
@@ -219,13 +223,14 @@ input{width:100%;padding:10px;border-radius:9px;border:1px solid rgba(160,180,25
 <div class="card"><h2>固件 OTA</h2><div class="row">
 <div><label>版本号</label><input id="fver" value="${esc(fw.fw || '')}"></div>
 <div><label>选择固件 .bin</label><input id="ffile" type="file" accept=".bin"></div>
+<div><label>强制更新</label><input id="fforce" type="checkbox" style="width:auto;height:auto"></div>
 <button id="fup">上传并发布</button><span class="m" id="m3"></span></div>
 <div class="row"><a class="btn" href="/fw.bin" target="_blank">下载当前固件</a><span class="m">${fw.size ? (fw.size / 1024).toFixed(0) + ' KB · ' + esc((fw.uploadedAt || '').slice(0, 16).replace('T', ' ')) : ''}</span></div></div>
 <script>
 const key=new URLSearchParams(location.search).get('key');
 const DEVICES=${devicesJson};
 const $=id=>document.getElementById(id);
-document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{
+document.querySelectorAll('tr[data-edit]').forEach(b=>b.onclick=()=>{
  const d=DEVICES.find(x=>x.dev===b.dataset.edit);if(!d)return;
  ['dev','authorized','url','allow','block','fw','fwurl','note'].forEach(f=>$(f).value=d[f]??'');
  $('m1').textContent='';
@@ -247,7 +252,7 @@ $('gsave').onclick=async()=>{
 $('fup').onclick=async()=>{
  const f=$('ffile').files[0];if(!f){$('m3').textContent='选择文件';return;}
  $('m3').textContent='上传中';
- const r=await fetch('/admin/upload?key='+encodeURIComponent(key)+'&fw='+encodeURIComponent($('fver').value),
+ const r=await fetch('/admin/upload?key='+encodeURIComponent(key)+'&fw='+encodeURIComponent($('fver').value)+'&force='+($('fforce').checked?'1':'0'),
   {method:'POST',headers:{'Content-Type':'application/octet-stream'},body:await f.arrayBuffer()});
  const d=await r.json();$('m3').textContent=d.ok?'已发布 '+d.fw:'失败';if(d.ok)location.reload();
 };
