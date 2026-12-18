@@ -41,8 +41,7 @@
  * 【Web 界面】（连上热点后浏览器打开 192.168.4.1）：
  *   首页 /        ：游戏启动器风格（问候语 / 通往外部世界按钮 / 右上齿轮）
  *   跳转网页 /go  ：解锁 + 302 跳到目标网址（这一步才真正开始放行）
- *   设置   /config：左侧板块导航 + 右侧设置项（基础 / 网络 / 云控 / 关于本设备）
- *                   云控板块可改云控地址、看同步状态、手动同步；关于本设备看硬件/软件版本+设备ID
+ *   设置   /config：悬浮窗口（基础 / 网络 / 关于本设备），首页右上齿轮直接打开；不在界面展示云控细节
  *   日志   /logs  ：实时显示串口日志（meta refresh 自动刷新）
  *
  * 【稳定性已修复的历史坑（都保留）】：
@@ -1142,6 +1141,7 @@ void clearConfig() {
 // 前向声明：下列函数在本文件后部定义，但被前面的 handler / 串口命令调用，
 // 先声明以免编译报「未声明」。
 const char* encShort(uint8_t e);
+String cfgPanel(const String& msg);
 void forceUplinkRetry();
 void uplinkLog(const char* tag);
 
@@ -1186,6 +1186,43 @@ background:#020617;color:#7dd3fc;padding:12px;border-radius:10px;margin:8px 0;us
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
 </style>)rawliteral";
 
+// 设置浮窗样式：自包含，首页与独立设置页共用；无外部字体/图标请求。
+const char CFG_CSS[] = R"rawliteral(
+<style>
+.ov{display:none;position:fixed;inset:0;z-index:20;align-items:center;justify-content:center;padding:20px;background:rgba(5,8,22,.64);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
+.ov.on{display:flex}
+.panel{width:min(560px,100%);max-height:86vh;overflow:auto;background:linear-gradient(155deg,rgba(34,40,72,.97),rgba(13,16,34,.98));border:1px solid rgba(160,180,255,.2);border-radius:20px;box-shadow:0 32px 90px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.07);transform:translateY(16px) scale(.985);opacity:0;transition:transform .24s ease,opacity .24s ease}
+.ov.on .panel{transform:none;opacity:1}
+.ph{display:flex;align-items:center;justify-content:space-between;padding:20px 22px 12px}
+.ph h1{margin:0;font-size:20px;font-weight:600;letter-spacing:.06em;color:#eef1ff}
+.x{width:30px;height:30px;border:1px solid rgba(255,255,255,.16);border-radius:50%;background:rgba(255,255,255,.05);color:#c7d0f5;font-size:17px;line-height:1;cursor:pointer}
+.tabs{display:flex;gap:6px;padding:0 22px 16px;border-bottom:1px solid rgba(255,255,255,.08)}
+.tabs a{flex:1;text-align:center;padding:9px 4px;border-radius:9px;color:#9aa4d4;font-size:13px;text-decoration:none;white-space:nowrap}
+.tabs a.on{background:rgba(130,150,255,.18);color:#e6ecff;box-shadow:inset 0 0 0 1px rgba(160,180,255,.25)}
+.pb{padding:18px 22px 22px}
+.tab{display:none}.tab.on{display:block}
+label{display:block;margin:0 0 7px;font-size:12px;color:#9aa4d4;letter-spacing:.04em}
+input,select{width:100%;box-sizing:border-box;padding:11px 12px;border-radius:10px;border:1px solid rgba(160,180,255,.2);background:rgba(4,8,22,.5);color:#eef1ff;font-size:14px;outline:none}
+input:focus{border-color:rgba(160,180,255,.55)}
+.f{margin-bottom:16px}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+.btn{flex:1;min-width:110px;text-align:center;padding:11px 14px;border-radius:10px;border:1px solid transparent;background:linear-gradient(135deg,#6d84ff,#8a6cff);color:#fff;font-size:14px;font-weight:600;text-decoration:none;cursor:pointer}
+.btn.sec{background:rgba(255,255,255,.06);border-color:rgba(160,180,255,.2);color:#cdd5f5}
+.btn.warn{background:rgba(190,60,60,.22);border-color:rgba(255,120,120,.3);color:#ffc4c4}
+.kv{font-size:13px;color:#9aa4d4;line-height:1.9;word-break:break-all}
+.kv b{color:#e6ecff;font-weight:600}
+.wifi{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.05);margin-bottom:7px}
+.wifi a{flex:1;color:#e6ecff;text-decoration:none;font-size:14px}
+.wifi .sig{color:#8792c4;font-size:12px;white-space:nowrap}
+.idbox{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;letter-spacing:.06em;background:rgba(4,8,22,.55);color:#8fd3ff;padding:11px;border-radius:10px;margin:6px 0 4px;user-select:all}
+.m{padding:10px 12px;border-radius:10px;background:rgba(30,160,140,.16);color:#8ff0dc;font-size:13px;margin-bottom:14px}
+body.cfgpage{margin:0;padding:20px;min-height:100vh;background:radial-gradient(1200px 800px at 70% 30%,#1d2248 0%,#0b0d1b 65%,#070912 100%);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#eef1ff}
+body.cfgpage .ov{display:flex}
+body.cfgpage .panel{transform:none;opacity:1}
+@media(max-width:520px){.panel{max-height:92vh;border-radius:16px}.ph,.pb{padding-left:16px;padding-right:16px}.tabs{padding-left:16px;padding-right:16px}}
+</style>
+)rawliteral";
+
 String pageWrap(const String& title, const String& body) {
   String s = F("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
   s += F("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
@@ -1229,7 +1266,9 @@ void handleRoot() {
     ".bar{width:120px;height:2px;background:rgba(255,255,255,.16);margin-top:22px;overflow:hidden;border-radius:2px}"
     ".bar i{display:block;width:45%;height:100%;background:#a8b8ff;animation:glide 1.1s ease-in-out infinite}"
     "@keyframes glide{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}"
-    "</style></head><body>");
+    "</style>");
+  s += CFG_CSS;
+  s += F("</head><body>");
   // 内联矢量背景：深空 + 传送门光环 + 远山剪影 + 星点，约 1KB，无图片请求、不拖累加载
   s += F("<svg class=\"bg\" viewBox=\"0 0 1440 900\" preserveAspectRatio=\"xMidYMid slice\" aria-hidden=\"true\">"
     "<defs><radialGradient id=\"g\" cx=\"72%\" cy=\"48%\" r=\"55%\">"
@@ -1256,12 +1295,10 @@ void handleRoot() {
          "<circle cx=\"12\" cy=\"12\" r=\"3.2\"/>"
          "<path d=\"M19.4 15a1.6 1.6 0 0 0 .32 1.77l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.6 1.6 0 0 0-1.77-.32 1.6 1.6 0 0 0-.97 1.47V21a2 2 0 1 1-4 0v-.06a1.6 1.6 0 0 0-.97-1.47 1.6 1.6 0 0 0-1.77.32l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.6 1.6 0 0 0 .32-1.77 1.6 1.6 0 0 0-1.47-.97H3a2 2 0 1 1 0-4h.06a1.6 1.6 0 0 0 1.47-.97 1.6 1.6 0 0 0-.32-1.77l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.6 1.6 0 0 0 1.77.32H9a1.6 1.6 0 0 0 .97-1.47V3a2 2 0 1 1 4 0v.06a1.6 1.6 0 0 0 .97 1.47 1.6 1.6 0 0 0 1.77-.32l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.6 1.6 0 0 0-.32 1.77V9a1.6 1.6 0 0 0 1.47.97H21a2 2 0 1 1 0 4h-.06a1.6 1.6 0 0 0-1.47.97z\"/>"
          "</svg></button>"
-         "<div class=\"menu\" id=\"mn\"><a href=\"/config\">设置</a><a href=\"/logs\">日志</a></div>"
          "</div></div>"
          "<div class=\"bottom\"><div class=\"meta\">");
   s += hasUplink ? F("上级网络 · 已连接<br>") : F("上级网络 · 未连接<br>");
-  s += F("云控 "); s += cloudOnline ? F("已同步") : (cloudUrl.length() ? F("离线·用缓存") : F("未启用"));
-  s += F("<br>使用权 "); s += cloudAuthorized ? F("已授权") : F("未授权");
+  s += F("使用权 "); s += cloudAuthorized ? F("已授权") : F("未授权");
   s += F("<br>"); s += htmlEscape(effAp);
   s += F("</div><div style=\"flex:1;display:flex;flex-direction:column;align-items:flex-end;gap:10px\">");
   if (!cloudAuthorized)
@@ -1269,10 +1306,12 @@ void handleRoot() {
   s += F("<button class=\"enter"); s += cloudAuthorized ? F("") : F(" off");
   s += F("\" type=\"button\" id=\"go\">通往外部世界</button></div></div>"
          "<div class=\"curtain\" id=\"cv\"><p>正在前往异世界...</p><div class=\"bar\"><i></i></div></div>"
-         "<script>"
+         "<div class=\"ov\" id=\"ov\">");
+  s += cfgPanel("");
+  s += F("</div><script>"
          "var h=new Date().getHours();"
          "document.getElementById('greet').textContent=h<6?'夜深了':h<11?'早上好':h<14?'中午好':h<18?'下午好':'晚上好';"
-         "document.getElementById('gb').onclick=function(){document.getElementById('mn').classList.toggle('on')};"
+         "document.getElementById('gb').onclick=function(){window.cfgShow()};"
          "var auth="); s += cloudAuthorized ? F("1") : F("0");
   s += F(";document.getElementById('go').onclick=function(){"
          "if(!auth){alert('暂无使用权，请联系管理员为本设备分配使用权。');return;}"
@@ -1290,19 +1329,16 @@ void handleGo() {
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html; charset=utf-8", pageWrap("暂无使用权",
       "<div class=\"card\"><h1 style=\"color:#fbbf24\">暂无使用权</h1>"
-      "<p>请联系管理员为本设备分配使用权。设备 ID 可在"
-      "<a href=\"/config#about\">设置 → 关于本设备</a>查看。</p>"
-      "<p style=\"color:#94a3b8;font-size:13px\">管理员在云端开通后，本设备会自动同步并解锁，"
-      "无需重启。</p><div class=\"btns\"><a class=\"btn sec\" href=\"/\">返回首页</a>"
-      "<a class=\"btn sec\" href=\"/config#cloud\">云控设置</a></div></div>"));
+      "<p>请联系管理员开通。设备 ID 见"
+      "<a href=\"/?t=about\">设置 → 关于本设备</a>。</p>"
+      "<div class=\"btns\"><a class=\"btn sec\" href=\"/\">返回首页</a></div></div>"));
     return;
   }
   if (!hasUplink) {
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html; charset=utf-8", pageWrap("未配置上级 WiFi",
-      "<div class=\"card\"><h1>还不能上网</h1><p>尚未配置上级 WiFi，请在"
-      "<a href=\"/config\">设置</a>里「扫描附近 WiFi」并输入密码配网。</p>"
-      "<div class=\"btns\"><a class=\"btn sec\" href=\"/config\">去设置</a>"
+      "<div class=\"card\"><h1>无法上网</h1><p>尚未配置上级 WiFi。</p>"
+      "<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=net\">去配置</a>"
       "<a class=\"btn sec\" href=\"/\">返回首页</a></div></div>"));
     return;
   }
@@ -1343,34 +1379,27 @@ void probeResponse() {
   web.send(302, "text/plain", "open portal");
 }
 
-// 设置页：改网址/模式/放行域/屏蔽域/热点名 + 扫描附近 WiFi 配网
-void handleConfig(const String& msg) {
+// 设置浮窗内容：基础 / 网络 / 关于本设备
+String cfgPanel(const String& msg) {
   String b;
-  if (msg.length()) { b += F("<div class=\"m\">"); b += htmlEscape(msg); b += F("</div>"); }
-  b += F("<div class=\"card\"><h1>设置</h1>");
-
-  // 左侧板块导航（纯前端 tab 切换，CNA 迷你浏览器禁 JS 时默认显示「基础」）
-  b += F("<div class=\"cfg\"><aside>"
+  b += F("<div class=\"panel\"><div class=\"ph\"><h1>设置</h1>"
+         "<button class=\"x\" type=\"button\" id=\"cx\" aria-label=\"关闭\">×</button></div>"
+         "<div class=\"tabs\">"
          "<a href=\"#basic\" class=\"on\" data-t=\"basic\">基础</a>"
          "<a href=\"#net\" data-t=\"net\">网络</a>"
-         "<a href=\"#cloud\" data-t=\"cloud\">云控</a>"
-         "<a href=\"#about\" data-t=\"about\">关于本设备</a>"
-         "</aside><section>");
+         "<a href=\"#about\" data-t=\"about\">关于本设备</a></div><div class=\"pb\">");
+  if (msg.length()) { b += F("<div class=\"m\">"); b += htmlEscape(msg); b += F("</div>"); }
 
-  // ---- 板块 1：基础 ----
-  b += F("<div class=\"tab on\" id=\"tab-basic\">");
-  b += F("<form method=\"post\" action=\"/save\">");
-  b += F("<label>连上后要跳转的网站（http:// 或 https:// 开头）</label><input name=\"url\" value=\"");
-  b += htmlEscape(effUrl); b += F("\">");
-  b += F("<label>热点名（改了要重启板子）</label><input name=\"ap\" value=\""); b += htmlEscape(effAp); b += F("\">");
-  b += F("<div class=\"s\">DNS 放行名单由云端按设备 ID 统一下发，本机不再配置模式；见「云控」板块。</div>");
-  b += F("<div class=\"btns\"><button class=\"btn\" type=\"submit\">保存</button></div></form>");
+  b += F("<div class=\"tab on\" id=\"tab-basic\"><form method=\"post\" action=\"/save\">"
+         "<div class=\"f\"><label>跳转网址</label><input name=\"url\" value=\"");
+  b += htmlEscape(effUrl);
+  b += F("\"></div><div class=\"f\"><label>热点名称</label><input name=\"ap\" value=\"");
+  b += htmlEscape(effAp);
+  b += F("\"></div><div class=\"btns\"><button class=\"btn\" type=\"submit\">保存</button></div></form></div>");
+
+  b += F("<div class=\"tab\" id=\"tab-net\"><div class=\"kv\">");
+  b += htmlEscape(effSta.length() ? ("当前上级：" + effSta) : "尚未配置上级 WiFi");
   b += F("</div>");
-
-  // ---- 板块 2：网络（上级 WiFi 配网）----
-  b += F("<div class=\"tab\" id=\"tab-net\">");
-  b += F("<p class=\"kv\">");
-  b += htmlEscape(effSta.length() ? ("当前上级：" + effSta) : "尚未配置上级 WiFi"); b += F("</p>");
   if (scanCount > 0) {
     for (int i = 0; i < scanCount; i++) {
       String ssid = scanList[i].ssid;
@@ -1384,75 +1413,52 @@ void handleConfig(const String& msg) {
   } else {
     b += F("<div class=\"btns\"><a class=\"btn\" href=\"/wifiscan\">扫描附近 WiFi</a></div>");
   }
-  b += F("<form method=\"get\" action=\"/wifiset\">");
-  b += F("<label>或手动输入 WiFi 名称</label>");
-  b += F("<input name=\"ssid\" maxlength=\"32\" placeholder=\"例如 MyWiFi_2G\">");
-  b += F("<div class=\"btns\"><button class=\"btn sec\" type=\"submit\">下一步：输入密码</button></div></form>");
-  b += F("</div>");
+  b += F("<form method=\"get\" action=\"/wifiset\" style=\"margin-top:16px\">"
+         "<div class=\"f\"><label>手动输入</label>"
+         "<input name=\"ssid\" maxlength=\"32\" placeholder=\"WiFi 名称\"></div>"
+         "<div class=\"btns\"><button class=\"btn sec\" type=\"submit\">输入密码</button></div></form></div>");
 
-  // ---- 板块 3：云控 ----
-  b += F("<div class=\"tab\" id=\"tab-cloud\">");
-  b += F("<div class=\"kv\">状态：<span class=\"dot\" style=\"background:");
-  b += cloudOnline ? F("#22c55e") : F("#f59e0b"); b += F("\"></span><b>");
-  b += cloudOnline ? F("已同步") : (cloudUrl.length() ? F("离线（用缓存名单）") : F("未启用"));
-  b += F("</b><br>上次同步：");
-  b += cloudLastSync ? String((millis() - cloudLastSync) / 1000) + F(" 秒前") : F("从未");
-  if (cloudLastError.length()) { b += F("<br><span style=\"color:#fca5a5\">错误："); b += htmlEscape(cloudLastError); b += F("</span>"); }
-  b += F("</div>");
-  b += F("<form method=\"post\" action=\"/cloudsave\">");
-  b += F("<label>云控接口地址（GET，返回 JSON；留空＝禁用云控）</label>");
-  b += F("<input name=\"curl\" placeholder=\"https://your.domain/config\" value=\""); b += htmlEscape(cloudUrl); b += F("\">");
-  b += F("<div class=\"s\">请求格式：<b>&lt;地址&gt;?dev=&lt;设备ID&gt;</b><br>"
-         "返回：{\"allow\":\"a.com,b.com\",\"block\":\"x.com\",\"url\":\"https://…\"}<br>"
-         "allow 留空＝不限制；block 始终优先。每 5 分钟自动同步，失败沿用缓存。</div>");
-  b += F("<div class=\"btns\"><button class=\"btn\" type=\"submit\">保存地址</button>"
-         "</form><form method=\"post\" action=\"/cloudsync\">"
-         "<button class=\"btn sec\" type=\"submit\">立即同步</button></form></div>");
-  b += F("<div class=\"kv\" style=\"margin-top:10px\">当前白名单：<b>");
-  b += cloudAllow.length() ? htmlEscape(cloudAllow) : F("（空＝不限制）");
-  b += F("</b><br>当前黑名单：<b>");
-  b += cloudBlock.length() ? htmlEscape(cloudBlock) : F("（空）");
-  b += F("</b></div>");
-  b += F("</div>");
-
-  // ---- 板块 4：关于本设备 ----
-  b += F("<div class=\"tab\" id=\"tab-about\">");
-  b += F("<div class=\"kv\">芯片型号：<b>"); b += ESP.getChipModel(); b += F("</b><br>");
-  b += F("硬件版本（Chip Revision）：<b>rev"); b += String(ESP.getChipRevision()); b += F("</b><br>");
-  b += F("CPU 核心：<b>"); b += String(ESP.getChipCores()); b += F(" 核 @ "); b += String(ESP.getCpuFreqMHz()); b += F(" MHz</b><br>");
-  b += F("Flash 容量：<b>"); b += String(ESP.getFlashChipSize() / (1024 * 1024)); b += F(" MB</b><br>");
-  b += F("空闲内存：<b>"); b += String(ESP.getFreeHeap() / 1024); b += F(" KB</b><br>");
-  b += F("软件版本：<b>"); b += F(FW_VERSION); b += F("</b>");
-  if (otaVersion.length()) {
-    b += F("<br>云端最新：<b>"); b += htmlEscape(otaVersion); b += F("</b>");
-    if (otaVersion != FW_VERSION && otaUrl.length())
-      b += F(" <span style=\"color:#fbbf24\">（可升级）</span>");
-  }
-  b += F("</div>");
-  b += F("<label>设备唯一标识符（云控区分设备用，复制给云端）</label>");
-  b += F("<div class=\"idbox\">"); b += deviceId; b += F("</div>");
+  b += F("<div class=\"tab\" id=\"tab-about\"><div class=\"kv\">");
+  b += F("芯片：<b>"); b += ESP.getChipModel(); b += F(" rev"); b += String(ESP.getChipRevision()); b += F("</b><br>");
+  b += F("软件：<b>"); b += F(FW_VERSION); b += F("</b><br>");
+  b += F("CPU：<b>"); b += String(ESP.getChipCores()); b += F(" 核 / "); b += String(ESP.getCpuFreqMHz()); b += F(" MHz</b><br>");
+  b += F("存储：<b>"); b += String(ESP.getFlashChipSize() / (1024 * 1024)); b += F(" MB</b><br>");
+  b += F("内存：<b>"); b += String(ESP.getFreeHeap() / 1024); b += F(" KB</b></div>");
+  b += F("<label style=\"margin-top:14px\">设备 ID</label><div class=\"idbox\">"); b += deviceId; b += F("</div>");
   b += F("<div class=\"btns\">");
-  if (otaUrl.length())
-    b += F("<form method=\"post\" action=\"/ota\"><button class=\"btn sec\" type=\"submit\">立即升级固件（OTA）</button></form>");
-  b += F("<form method=\"post\" action=\"/reboot\"><button class=\"btn sec\" type=\"submit\">重启板子</button></form>");
-  if (unlocked)
-    b += F("<form method=\"post\" action=\"/lock\"><button class=\"btn sec\" type=\"submit\">锁回门户</button></form>");
-  b += F("<form method=\"post\" action=\"/reset\"><button class=\"btn warn\" type=\"submit\">恢复出厂默认</button></form>");
-  b += F("</div>");
-  b += F("<div class=\"s\">DNS 白/黑名单是软限制：挡不住直连 IP、客户端自带 DoH、已缓存解析。"
-         "硬隔离请在上级网络做。WiFi 密码明文存在本机 NVS，仅供本地演示。</div>");
-  b += F("</div>");
+  if (otaUrl.length()) b += F("<form method=\"post\" action=\"/ota\" style=\"display:contents\"><button class=\"btn sec\" type=\"submit\">升级固件</button></form>");
+  b += F("<a class=\"btn sec\" href=\"/logs\">日志</a>"
+         "<form method=\"post\" action=\"/reboot\" style=\"display:contents\"><button class=\"btn sec\" type=\"submit\">重启</button></form>");
+  if (unlocked) b += F("<form method=\"post\" action=\"/lock\" style=\"display:contents\"><button class=\"btn sec\" type=\"submit\">锁回门户</button></form>");
+  b += F("<form method=\"post\" action=\"/reset\" style=\"display:contents\"><button class=\"btn warn\" type=\"submit\">恢复出厂</button></form>");
+  b += F("</div></div></div>");
 
-  b += F("</section></div></div>");
-  // tab 切换脚本（内联少量 JS；无 JS 时基础板块仍可用）
-  b += F("<script>(function(){var as=document.querySelectorAll('.cfg aside a'),"
-         "ts=document.querySelectorAll('.tab');function show(t){as.forEach(function(a){"
-         "a.classList.toggle('on',a.dataset.t===t)});ts.forEach(function(d){"
-         "d.classList.toggle('on',d.id==='tab-'+t)})}as.forEach(function(a){"
-         "a.onclick=function(e){e.preventDefault();show(a.dataset.t)}});"
-         "var h=location.hash.replace('#','');if(h)show(h)})();</script>");
+  b += F("<script>(function(){var ov=document.getElementById('ov'),"
+         "as=document.querySelectorAll('.tabs a'),ts=document.querySelectorAll('.tab'),"
+         "x=document.getElementById('cx');"
+         "function tab(t){as.forEach(function(a){a.classList.toggle('on',a.dataset.t===t)});"
+         "ts.forEach(function(d){d.classList.toggle('on',d.id==='tab-'+t)})}"
+         "window.cfgShow=function(t){if(ov)ov.classList.add('on');if(t)tab(t)};"
+         "window.cfgHide=function(){if(ov)ov.classList.remove('on')};"
+         "as.forEach(function(a){a.onclick=function(e){e.preventDefault();tab(a.dataset.t)}});"
+         "if(x)x.onclick=function(){if(document.body.classList.contains('cfgpage'))location.href='/';else window.cfgHide()};"
+         "if(ov)ov.onclick=function(e){if(e.target===ov)window.cfgHide()};"
+         "document.addEventListener('keydown',function(e){if(e.key==='Escape')window.cfgHide()});"
+         "var m=location.search.match(/[?&]t=([^&]+)/);if(m)window.cfgShow(decodeURIComponent(m[1]));"
+         "})();</script>");
+  return b;
+}
+
+void handleConfig(const String& msg) {
+  String s = F("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+               "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
+               "<title>设置</title>");
+  s += CFG_CSS;
+  s += F("</head><body class=\"cfgpage\"><div class=\"ov\" id=\"ov\">");
+  s += cfgPanel(msg);
+  s += F("</div></body></html>");
   web.sendHeader("Cache-Control", "no-store");
-  web.send(200, "text/html; charset=utf-8", pageWrap("设置", b));
+  web.send(200, "text/html; charset=utf-8", s);
 }
 
 // 加密方式简写
@@ -1490,7 +1496,7 @@ void handleWifiScan() {
     WiFi.scanDelete();
     logf("[CFG] 扫描到 %d 个 AP\n", scanCount);
   }
-  web.sendHeader("Location", "/config", true);
+  web.sendHeader("Location", "/?t=net", true);
   web.sendHeader("Cache-Control", "no-store");
   web.send(302, "text/plain", "");
 }
@@ -1505,7 +1511,7 @@ void handleWifiSet() {
   b += F("<input type=\"hidden\" name=\"ssid\" value=\""); b += htmlEscape(ssid); b += F("\">");
   b += F("<label>WiFi 密码（开放网络留空）</label><input name=\"pass\" type=\"password\" placeholder=\"输入密码\">");
   b += F("<button class=\"btn\" type=\"submit\">保存并连接</button></form>");
-  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/config\">返回设置</a>");
+  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=basic\">返回设置</a>");
   b += F("<a class=\"btn sec\" href=\"/wifiscan\">重新扫描</a></div></div>");
   b += F("<div class=\"s\">ESP32 只支持 2.4G；若是 5G/双频合一网络会连不上。<br>");
   b += F("<b>只有连接成功才会保存配置</b>；密码错误会直接在本页提示，不会保存错误密码。</div>");
@@ -1522,7 +1528,7 @@ void handleWifiSave() {
     web.sendHeader("Cache-Control", "no-store");
     web.send(400, "text/html; charset=utf-8", pageWrap("参数错误",
       "<div class=\"card\"><p>SSID 或密码含非法字符/超长。</p>"
-      "<div class=\"btns\"><a class=\"btn sec\" href=\"/config\">返回设置</a></div></div>"));
+      "<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=basic\">返回设置</a></div></div>"));
     return;
   }
   // 记录本次尝试；先不开自动重连——密码错时只试一次，不让驱动层每 30s 锤 AP 信标（否则「热点又没了」）
@@ -1540,7 +1546,7 @@ void handleWifiSave() {
 // 配网结果页：无 JS，靠 meta refresh 每 2 秒自动刷新本页轮询连接结果
 void handleWifiResult() {
   if (!attemptActive) {   // 没有进行中的尝试，直接回设置
-    web.sendHeader("Location", "/config", true);
+    web.sendHeader("Location", "/?t=net", true);
     web.sendHeader("Cache-Control", "no-store");
     web.send(302, "text/plain", "");
     return;
@@ -1576,7 +1582,7 @@ void handleWifiResult() {
     b += F("<p>已连上 <b>"); b += htmlEscape(attemptSsid);
     b += F("</b>，可以上网（L2 直通 "); b += bridgeActive ? F("已启用") : F("未启用，看日志"); b += F("）。</p>");
     b += F("<div class=\"btns\"><a class=\"btn\" href=\"/\">返回首页</a>");
-    b += F("<a class=\"btn sec\" href=\"/config\">设置</a></div></div>");
+    b += F("<a class=\"btn sec\" href=\"/?t=basic\">设置</a></div></div>");
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html; charset=utf-8", pageWrap("连接成功", b));
     return;
@@ -1595,7 +1601,7 @@ void handleWifiResult() {
     b += urlEncode(attemptSsid); b += F("\">返回重试</a>");
     b += F("<a class=\"btn sec\" href=\"/wifiscan\">重新扫描</a>");
     b += F("<a class=\"btn sec\" href=\"/wififorce\">仍要保存此配置</a>");
-    b += F("<a class=\"btn sec\" href=\"/config\">设置</a></div></div>");
+    b += F("<a class=\"btn sec\" href=\"/?t=basic\">设置</a></div></div>");
     b += F("<div class=\"s\">提示：ESP32 只支持 2.4G；5G / 双频合一网络会连不上。密码区分大小写。<br>");
     b += F("若确实无误但仍连不上（如企业网络/特殊加密），可点「仍要保存此配置」先存着，设备会在后台持续重试。</div>");
     web.sendHeader("Cache-Control", "no-store");
@@ -1609,7 +1615,7 @@ void handleWifiResult() {
   b += F("<p>正在连接 <b>"); b += htmlEscape(attemptSsid);
   b += F("</b>，已等待 "); b += String((unsigned)(elapsed / 1000)); b += F(" 秒…</p>");
   b += F("<p class=\"s\">这是 2.4G 网络，ESP32 不支持 5G。请稍候，页面会自动刷新。</p>");
-  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/config\">取消</a></div></div>");
+  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=basic\">取消</a></div></div>");
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "text/html; charset=utf-8", pageWrap("正在连接", b));
 }
@@ -1617,7 +1623,7 @@ void handleWifiResult() {
 // 执意保存：即使当前连不上，也把这次尝试的 SSID/密码落盘，并让设备后台持续重试
 void handleWifiForce() {
   if (!attemptActive) {        // 没有进行中的尝试，直接回设置
-    web.sendHeader("Location", "/config", true);
+    web.sendHeader("Location", "/?t=net", true);
     web.sendHeader("Cache-Control", "no-store");
     web.send(302, "text/plain", "");
     return;
@@ -1642,7 +1648,7 @@ void handleWifiForce() {
   b += F("</b> 的凭据，但当前尚未连上。设备会在后台持续尝试连接。</p>");
   b += F("<p class=\"err\">未连上原因："); b += provFailHint(lastDisconnectReason); b += F("</p>");
   b += F("<div class=\"btns\"><a class=\"btn\" href=\"/\">返回首页</a>");
-  b += F("<a class=\"btn sec\" href=\"/config\">设置</a>");
+  b += F("<a class=\"btn sec\" href=\"/?t=basic\">设置</a>");
   b += F("<a class=\"btn sec\" href=\"/logs\">查看日志</a></div></div>");
   b += F("<div class=\"s\">若密码确实错误，后台重试若干次后会自动停重连以保护热点；可到设置页点「重新连接」再试，配置不会丢。</div>");
   web.sendHeader("Cache-Control", "no-store");
@@ -1686,7 +1692,7 @@ void handleLogs() {
   b += htmlEscape(snap.length() ? snap : String(F("（暂无日志）")));
   b += F("</pre></div>");
   b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/\">返回首页</a>");
-  b += F("<a class=\"btn sec\" href=\"/config\">设置</a></div>");
+  b += F("<a class=\"btn sec\" href=\"/?t=basic\">设置</a></div>");
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "text/html; charset=utf-8", pageWrap("日志", b));
 }
@@ -2534,9 +2540,7 @@ void setup() {
     bool wifiChanged = (sta != oldSta || p != oldPass);
     logf("[CFG] 网页保存 URL=%s AP=%s\n", effUrl.c_str(), effAp.c_str());
     if (wifiChanged) { logf("[CFG] 上级 WiFi 已改，立即重连\n"); forceUplinkRetry(); }
-    handleConfig(wifiChanged
-      ? "已保存：上级 WiFi 已立即重连，看日志/串口确认；仅改了热点名才需要重启。"
-      : "已保存：网址立即生效；若改了热点名，请点「重启板子」。");
+    handleConfig("已保存");
   });
   web.on("/cloudsave", HTTP_POST, []() {
     String v = web.arg("curl"); v.trim();
@@ -2547,15 +2551,15 @@ void setup() {
     cloudUrl = v; saveCloudConfig();
     logf("[CFG] 云控地址已保存=%s\n", v.length() ? v.c_str() : "(禁用)");
     if (v.length()) cloudSyncNow(true);
-    handleConfig(v.length() ? "云控地址已保存并尝试同步，见下方状态。" : "云控已禁用，使用上次缓存的名单。");
+    handleConfig("已保存");
   });
   web.on("/cloudsync", HTTP_POST, []() {
     cloudSyncNow(true);
-    handleConfig(cloudOnline ? "云控同步成功，名单已更新。" : ("云控同步失败：" + cloudLastError));
+    handleConfig(cloudOnline ? "同步成功" : "同步失败");
   });
   web.on("/ota", HTTP_POST, []() {
-    if (!otaUrl.length()) { handleConfig("没有可升级的固件地址：请先云控同步。"); return; }
-    handleConfig("开始 OTA 升级，请勿断电；约 1 分钟内板子会自动重启。串口看进度。");
+    if (!otaUrl.length()) { handleConfig("无可用固件地址"); return; }
+    handleConfig("升级中，请勿断电");
     // 延迟触发：先让 HTTP 响应发出去，再同步升级（升级会长时间占用 CPU）
     delay(200);
     otaStart(otaUrl);
@@ -2580,7 +2584,7 @@ void setup() {
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html; charset=utf-8",
              pageWrap("重启中", "<div class=\"card\"><p>正在重启，约 3 秒后重新连接 WiFi。</p>"
-                      "<p><a href=/config>返回设置</a></p></div>"));
+                      "<p><a href=\"/?t=basic\">返回设置</a></p></div>"));
     delay(300); ESP.restart();
   });
   web.onNotFound([]() {
