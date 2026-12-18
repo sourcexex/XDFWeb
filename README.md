@@ -65,10 +65,13 @@
 
 ### 线上实例
 
-- 云控接口：`https://esp32-portal-cloud.yuelunovo.workers.dev/config`
+- 云控接口：`https://portal.yuelunovo.dpdns.org/config`
 - 管理台：同域 `/admin?key=<ADMIN_KEY>`（密钥已存为 Worker secret，不在仓库里）
 - 固件下载：同域 `/fw.bin`
-- 设备烧录后用串口 `SET CLOUD=https://esp32-portal-cloud.yuelunovo.workers.dev/config` 写入
+- 设备默认已写入上面的云控地址；如需改用串口 `SET CLOUD=https://portal.yuelunovo.dpdns.org/config` 覆盖
+
+> **必须用自定义域名，不要用 `*.workers.dev`**：后者在国内被 DNS 污染、直连超时。
+> `portal.yuelunovo.dpdns.org` 已开启 CF 橙云代理（CNAME → Worker，proxied），国内可直连。
 
 `cloudflare-worker.js` 是完整的单文件云控服务（设备配置 + 跳转网址 + 固件 OTA + 管理台）。
 

@@ -93,7 +93,7 @@ const char* STA_SSID = "Your-SSID";          // 上级 2.4G WiFi 名（外网出
 const char* STA_PASS = "password";          // 上级 WiFi 密码
 
 // ---- 云控配置 ----
-const char* CLOUD_URL_DEFAULT = "";          // 云控接口地址（设置页填写，留空=不启用云控，用本地离线名单）
+const char* CLOUD_URL_DEFAULT = "https://portal.yuelunovo.dpdns.org/config"; // 云控接口（CF 代理自定义域名，国内可直连）
 #define FW_VERSION "4.0.0-cloud"             // 软件版本（关于本设备显示）
 #define DEVICE_ID_PREFIX "CP-"               // 设备唯一 ID 前缀，后接 12 位 efuse MAC
 #define CLOUD_SYNC_MS 300000UL               // 云控自动同步周期 5 分钟
