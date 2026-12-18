@@ -24,21 +24,25 @@
  *  - WiFiManager / ESPAsync_WiFiManager：设置页「扫描附近 WiFi → 选一个 → 输密码配网」
  *    的交互范式，本版用纯 HTML 表单（不依赖 JS）复刻。
  *
- * 【三种模式】PORTAL_MODE，网页 /config、串口 SET MODE 都能改，立即生效：
- *   0 = 模式A · 开放外网：放行后所有域名都真实转发 DNS，配合 NAPT 任意上网。
- *   1 = 模式B · 白名单  ：放行后只给「指定域名及其子域名」做真实解析，其余 NXDOMAIN。
- *   2 = 模式C · 黑名单  ：放行后「不放行指定网站」——其余域名全转发，仅屏蔽列表内域名。
- *   ★ 三种模式下，系统「联网检测」域名【始终本地应答成 192.168.4.1】，绝不转发到外网，
- *     探测请求到达本板后一律 302 回门户，CNA 弹窗保持打开；又不把检测域名当「被放行网站」放出去。
+ * 【云控 DNS 白/黑名单】（v4，取代旧的三种本地模式）：
+ *   放行规则【不再本地配置】，改由云端按「设备唯一 ID」下发：
+ *     GET <云控地址>?dev=<DEVICE_ID>  →  {"allow":"a.com,b.com","block":"x.com","url":"https://..."}
+ *   ■ 每 5 分钟自动同步一次（有上行时），串口 SYNC 可手动立即同步；拉取失败用 NVS 缓存的
+ *     上次配置离线运行。云端示例见 cloudflare-worker.js（Cloudflare / EdgeOne 均可部署）。
+ *   ■ 判定：未放行=全劫持；放行后「探测域名」=本地应答（保持 CNA 弹窗）；
+ *     黑名单命中=NXDOMAIN；白名单非空且域名不在名单=NXDOMAIN；其余=真实转发。
+ *     白名单留空=不限制（除黑名单外全放行）；黑名单始终优先。
+ *   ■ 设备唯一 ID = 前缀 + efuse MAC（如 CP-A1B2C3D4E5F6），见「设置→关于本设备」。
  *
- * 【软限制，如实说明（不是 bug）】：ESP32 的 NAPT 只按 IP 转发，没有按域名的包过滤钩子。
+ * 【软限制，如实说明（不是 bug）】：L2 桥只按 MAC 转发，没有按域名的包过滤钩子。
  *   白/黑名单本质是「只给/不给这些域名做真实 DNS 解析」。能挡住浏览器输网址访问，但挡不住
  *   直连 IP、客户端自带 DoH、已缓存的解析结果、同 IP 上的其它服务。硬隔离请在上级网络做。
  *
  * 【Web 界面】（连上热点后浏览器打开 192.168.4.1）：
- *   首页 /        ：显示「热点已连接」+ 三个按钮（跳转指定网页 / 设置 / 日志）
+ *   首页 /        ：游戏启动器风格（问候语 / 通往外部世界按钮 / 右上齿轮）
  *   跳转网页 /go  ：解锁 + 302 跳到目标网址（这一步才真正开始放行）
- *   设置   /config：改网址/模式/放行域/屏蔽域/热点名 + 扫描附近 WiFi 配网
+ *   设置   /config：左侧板块导航 + 右侧设置项（基础 / 网络 / 云控 / 关于本设备）
+ *                   云控板块可改云控地址、看同步状态、手动同步；关于本设备看硬件/软件版本+设备ID
  *   日志   /logs  ：实时显示串口日志（meta refresh 自动刷新）
  *
  * 【稳定性已修复的历史坑（都保留）】：
@@ -65,7 +69,10 @@
 #include <WebServer.h>        // ESP32 自带同步 WebServer，够用且简单
 #include <WiFiUdp.h>          // 官方文件名 WiFiUdp.h；写 WiFiUDP.h 在 Linux/Mac 找不到
 #include <Preferences.h>      // NVS：网页配置断电不丢
-#include <Esp.h>              // ESP.restart()
+#include <Esp.h>              // ESP.restart / getEfuseMac / getChipModel 等硬件信息
+#include <HTTPClient.h>       // 云控配置拉取 + OTA 固件下载
+#include <WiFiClientSecure.h> // HTTPS 云控/固件（setInsecure 免证书，见 otaStart/cloudSyncNow）
+#include <Update.h>           // OTA 固件写入（esp32 httpUpdate 的底层）
 #include <esp_wifi.h>         // esp_wifi_set_ps / set_bandwidth：ESP32 中继旋钮
 #include <esp_netif.h>        // esp_netif_receive / dhcps_stop / set_ip_info：L2 桥投递与配网态切换
 // ★ L2 透明桥所用 IDF 内部 API（已核对本机 IDF 5.5 libnet80211.a 符号 + 反汇编确认签名）：
@@ -79,14 +86,35 @@ extern "C" {
 #include <string.h>
 #include <errno.h>            // DNS 发送失败时打印 errno，便于区分「无路由」与「内存不足」
 
-// ★★★ 出厂默认值：没有网页配置时生效 ★★★
+// ★★★ 出厂默认值：没有云控 / 没有网页配置时生效 ★★★
 const char* TARGET_URL = "https://example.com/";
-const int   PORTAL_MODE = 1;                 // 0=开放外网 1=白名单 2=黑名单
-const char* ALLOW_HOSTS = "";                // 模式B 放行域名（逗号分隔，留空=自动取网址域名）
-const char* BLOCK_HOSTS = "";                // 模式C 屏蔽域名（逗号分隔）
 const char* AP_SSID  = "Free-WiFi";          // 热点名（开放无密码，弹窗兼容性最好）
 const char* STA_SSID = "Your-SSID";          // 上级 2.4G WiFi 名（外网出口）
 const char* STA_PASS = "password";          // 上级 WiFi 密码
+
+// ---- 云控配置 ----
+const char* CLOUD_URL_DEFAULT = "";          // 云控接口地址（设置页填写，留空=不启用云控，用本地离线名单）
+#define FW_VERSION "4.0.0-cloud"             // 软件版本（关于本设备显示）
+#define DEVICE_ID_PREFIX "CP-"               // 设备唯一 ID 前缀，后接 12 位 efuse MAC
+#define CLOUD_SYNC_MS 300000UL               // 云控自动同步周期 5 分钟
+#define CLOUD_LIST_MAX 256                   // 云控下发的 allow/block 名单长度上限（逗号分隔域名）
+#define CLOUD_URL_MAX  192                   // 云控地址长度上限
+
+// 设备唯一 ID（efuse MAC 恒定，出厂烧录，不受恢复出厂影响）
+char deviceId[32] = "";
+String cloudUrl = "";                        // 当前云控地址（本地持久化）
+String cloudAllow = "", cloudBlock = "";     // 云控下发的名单（String 仅低频更新；热路径用固定 char 快照）
+bool   cloudOnline = false;                  // 最近一次云控拉取是否成功
+bool   cloudAuthorized = false;              // 云端是否授予本设备使用权（false=禁止放行/跳外网）
+bool   cloudNeedSync = false;                // 拿到上行 IP 后置位，loop 里尽快拉一次（HTTP 阻塞不放事件回调）
+uint32_t cloudLastSync = 0;                  // 最近一次成功同步的 millis()
+String cloudLastError = "";                  // 最近一次同步失败原因（设置页显示）
+String otaUrl = "";                          // 云端下发的最新固件地址（设置页/串口 OTA 用）
+String otaVersion = "";                      // 云端下发的最新固件版本号（关于本设备显示对比）
+// 热路径零分配快照：DNS 任务(core0)只读这里，云控更新(core1)时短暂持锁 memcpy。
+// 避免 core0 在 seedMux 内读 String::c_str() 时与 core1 的 String 写入形成堆锁反转（历史卡死根因）。
+portMUX_TYPE cloudMux = portMUX_INITIALIZER_UNLOCKED;
+char allowSnap[CLOUD_LIST_MAX] = "", blockSnap[CLOUD_LIST_MAX] = "";
 
 // 系统「联网检测」域名：只用于连通性探测，不是内容网站。三种模式都本地应答。
 const char* PROBE_HOSTS[] = {
@@ -307,8 +335,7 @@ void dnsCachePut(const char* host, uint32_t ip) {
 
 // 运行时生效配置（网页/串口可改）与 NVS 存储
 Preferences prefs;
-String effUrl, effAp, effSta, effPass, effAllow, effBlock;
-int   effMode = 0;
+String effUrl, effAp, effSta, effPass;
 bool usingSaved = false;
 String serialLine;
 
@@ -454,6 +481,8 @@ void uplinkLog(const char* tag);
 void handleWifiResult();                 // 配网结果页：连上才算配好，密码错直接报错不落盘
 void handleWifiForce();                  // 配网失败仍要保存此配置（后台持续重试）
 const char* provFailHint(uint8_t r);     // 配网失败原因中文提示
+void cloudSyncNow(bool manual);          // 立即从云端拉取白/黑名单（manual=true 时写串口日志）
+bool otaStart(const String& url);         // 从 URL 拉取固件并 OTA（同步返回是否成功启动升级）
 String urlEncode(const String& s);       // 拼 href 查询参数用
 
 // WiFi 事件回调：诊断 + 状态同步（事件驱动，参考 MycilaESPConnect 的状态机思路，比轮询更稳）
@@ -498,6 +527,7 @@ void onStaDisconnected(arduino_event_id_t ev, arduino_event_info_t info) {
 void onStaGotIp(arduino_event_id_t ev, arduino_event_info_t info) {
   if (ev != ARDUINO_EVENT_WIFI_STA_GOT_IP) return;
   hasUplink = true;
+  if (cloudUrl.length()) cloudNeedSync = true;   // 配网/重连成功 → 立即拉取云端配置（含使用权）
   initUpstreamDns();
   lastUpCh = WiFi.channel();   // 记下成功信道，重连时直连、不再全信道扫描打断射频
   consecAuthFail = 0;   // 连上了，清零「连续认证失败」计数
@@ -670,12 +700,29 @@ bool hostInListC(const char* hostIn, const char* bases, const char* fallback) {
   }
   return false;
 }
-uint8_t dnsActionC(const char* host, bool isUnlocked, int mode) {
+// 云控判定（纯函数，零全局依赖，热路径直接传固定 char 名单快照）：
+//   未放行          → DNS_LOCAL（全量劫持，保证弹窗）
+//   放行+探测域名   → DNS_LOCAL（保持 CNA 弹窗不自动关）
+//   命中黑名单      → DNS_DENY（黑名单始终优先）
+//   白名单非空且不在名单 → DNS_DENY（白名单放行制）
+//   其余            → DNS_FORWARD（真实转发）
+uint8_t dnsActionC(const char* host, bool isUnlocked, const char* allow, const char* block) {
   if (!isUnlocked) return DNS_LOCAL;
   if (isProbeHostC(host)) return DNS_LOCAL;
-  if (mode == 1 && !hostInListC(host, effAllow.c_str(), effUrl.c_str())) return DNS_DENY;
-  if (mode == 2 && hostInListC(host, effBlock.c_str(), "")) return DNS_DENY;
+  if (hostInListC(host, block, "")) return DNS_DENY;
+  if (allow && allow[0] && !hostInListC(host, allow, "")) return DNS_DENY;
   return DNS_FORWARD;
+}
+// 把云控名单（String）安全发布到热路径快照：先在锁外生成固定 char，再短暂持锁 memcpy。
+// core0 DNS 只读快照、绝不在这里读 String，避免锁内堆分配导致锁顺序反转卡死。
+void publishCloudLists() {
+  char a[CLOUD_LIST_MAX], b[CLOUD_LIST_MAX];
+  strncpy(a, cloudAllow.c_str(), CLOUD_LIST_MAX - 1); a[CLOUD_LIST_MAX - 1] = 0;
+  strncpy(b, cloudBlock.c_str(), CLOUD_LIST_MAX - 1); b[CLOUD_LIST_MAX - 1] = 0;
+  portENTER_CRITICAL(&cloudMux);
+  memcpy(allowSnap, a, sizeof(allowSnap));
+  memcpy(blockSnap, b, sizeof(blockSnap));
+  portEXIT_CRITICAL(&cloudMux);
 }
 // 解析查询第一个 question 的域名到 char 缓冲（已小写），返回 question 段结束偏移
 int dnsQuestionC(const uint8_t* p, int n, char* out, size_t cap) {
@@ -701,12 +748,11 @@ bool isProbeHost(const String& host) { return isProbeHostC(host.c_str()); }
 bool hostInList(const String& hostIn, const String& baseList, const String& fallback) {
   return hostInListC(hostIn.c_str(), baseList.c_str(), fallback.c_str());
 }
-bool hostAllowed(const String& host) { return hostInListC(host.c_str(), effAllow.c_str(), effUrl.c_str()); }
-bool hostBlocked(const String& host) { return hostInListC(host.c_str(), effBlock.c_str(), ""); }
+bool hostBlocked(const String& host) { return hostInListC(host.c_str(), blockSnap, ""); }
 
-// ---------- DNS 处置判定（String 包装，供网页/测试使用）----------
-uint8_t dnsAction(const String& hostIn, bool isUnlocked, int mode) {
-  return dnsActionC(hostIn.c_str(), isUnlocked, mode);
+// ---------- DNS 处置判定（String 包装，供网页/测试使用；读当前名单快照）----------
+uint8_t dnsAction(const String& hostIn, bool isUnlocked) {
+  return dnsActionC(hostIn.c_str(), isUnlocked, allowSnap, blockSnap);
 }
 int dnsQuestion(const uint8_t* p, int n, String& out) {
   char b[DNS_HOST_MAX];
@@ -909,7 +955,7 @@ esp_err_t onApRx(void *buf, uint16_t len, void *eb) {
       char host[DNS_HOST_MAX];
       int qend = dnsQuestionC(qdns, len - (int)(qdns - f), host, sizeof(host));
       if (qend > 0) {
-        uint8_t act = dnsActionC(host, unlocked, effMode);
+        uint8_t act = dnsActionC(host, unlocked && cloudAuthorized, allowSnap, blockSnap);
         if (act == DNS_FORWARD && !isProbeHostC(host)) {
           bool hijack = false;
           portENTER_CRITICAL(&seedMux);
@@ -1046,35 +1092,41 @@ void loadConfig() {
   prefs.begin("portal", false);
   usingSaved = prefs.getBool("cfg", false);
   if (usingSaved) {
-    effUrl   = prefs.getString("url",   String(TARGET_URL));
-    effAp    = prefs.getString("ap",    String(AP_SSID));
-    effSta   = prefs.getString("sta",   String(STA_SSID));
-    effPass  = prefs.getString("pass",  String(STA_PASS));
-    effAllow = prefs.getString("allow", String(ALLOW_HOSTS));
-    effBlock = prefs.getString("block", String(BLOCK_HOSTS));
-    effMode  = prefs.getInt("mode",     PORTAL_MODE);
+    effUrl     = prefs.getString("url",   String(TARGET_URL));
+    effAp      = prefs.getString("ap",    String(AP_SSID));
+    effSta     = prefs.getString("sta",   String(STA_SSID));
+    effPass    = prefs.getString("pass",  String(STA_PASS));
+    cloudUrl   = prefs.getString("curl",  String(CLOUD_URL_DEFAULT));
+    cloudAllow = prefs.getString("call",  "");
+    cloudBlock = prefs.getString("cblk",  "");
   } else {
     effUrl = TARGET_URL; effAp = AP_SSID; effSta = STA_SSID; effPass = STA_PASS;
-    effAllow = ALLOW_HOSTS; effBlock = BLOCK_HOSTS; effMode = PORTAL_MODE;
+    cloudUrl = CLOUD_URL_DEFAULT; cloudAllow = ""; cloudBlock = "";
   }
   prefs.end();
   if (!effAp.length()) effAp = AP_SSID;
-  if (effMode < 0 || effMode > 2) effMode = 0;
+  publishCloudLists();   // 启动时把持久化的云控名单发布到热路径快照
 }
-void saveConfig(const String& u, const String& ap, const String& sta,
-                const String& p, int mode, const String& allow, const String& block) {
+void saveConfig(const String& u, const String& ap, const String& sta, const String& p) {
   prefs.begin("portal", false);
   prefs.putBool("cfg", true);
   prefs.putString("url",   u);
   prefs.putString("ap",    ap);
   prefs.putString("sta",   sta);
   prefs.putString("pass",  p);
-  prefs.putString("allow", allow);
-  prefs.putString("block", block);
-  prefs.putInt("mode",     mode);
+  prefs.putString("curl",  cloudUrl);
+  prefs.putString("call",  cloudAllow);
+  prefs.putString("cblk",  cloudBlock);
   prefs.end();
-  effUrl = u; effAp = ap; effSta = sta; effPass = p;
-  effAllow = allow; effBlock = block; effMode = mode; usingSaved = true;
+  effUrl = u; effAp = ap; effSta = sta; effPass = p; usingSaved = true;
+}
+// 云控拉取成功后单独落盘名单（不触碰 WiFi/网址配置）
+void saveCloudConfig() {
+  prefs.begin("portal", false);
+  prefs.putString("curl",  cloudUrl);
+  prefs.putString("call",  cloudAllow);
+  prefs.putString("cblk",  cloudBlock);
+  prefs.end();
 }
 void clearConfig() {
   prefs.begin("portal", false);
@@ -1082,7 +1134,8 @@ void clearConfig() {
   prefs.end();
   usingSaved = false;
   effUrl = TARGET_URL; effAp = AP_SSID; effSta = STA_SSID; effPass = STA_PASS;
-  effAllow = ALLOW_HOSTS; effBlock = BLOCK_HOSTS; effMode = PORTAL_MODE;
+  cloudUrl = CLOUD_URL_DEFAULT; cloudAllow = ""; cloudBlock = "";
+  publishCloudLists();
 }
 
 // ===================== Web 界面 =====================
@@ -1118,6 +1171,19 @@ padding:12px;border-radius:10px;font-size:12px;max-height:60vh;overflow:auto}
 padding:11px;border-radius:10px;background:#1e293b;margin-bottom:8px}
 .wifi a{flex:1;color:#e2e8f0;text-decoration:none;font-size:15px}
 .wifi .sig{color:#94a3b8;font-size:13px;white-space:nowrap}
+/* 设置页：左侧板块导航 + 右侧设置项 */
+.cfg{display:flex;gap:14px;align-items:flex-start}
+.cfg aside{flex:0 0 92px;display:flex;flex-direction:column;gap:6px}
+.cfg aside a{display:block;padding:11px 6px;border-radius:10px;text-align:center;
+font-size:13px;color:#94a3b8;text-decoration:none;background:#1e293b;border:1px solid transparent}
+.cfg aside a.on{background:#0ea5e9;color:#04222f;font-weight:700;border-color:#38bdf8}
+.cfg section{flex:1;min-width:0}
+.tab{display:none}.tab.on{display:block}
+.kv{font-size:13px;color:#94a3b8;line-height:1.9;word-break:break-all}
+.kv b{color:#e2e8f0}
+.idbox{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:15px;letter-spacing:.05em;
+background:#020617;color:#7dd3fc;padding:12px;border-radius:10px;margin:8px 0;user-select:all}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
 </style>)rawliteral";
 
 String pageWrap(const String& title, const String& body) {
@@ -1129,12 +1195,6 @@ String pageWrap(const String& title, const String& body) {
   s += F("</div></body></html>");
   return s;
 }
-String modeName(int m) {
-  if (m == 1) return F("模式B · 白名单（只放行指定域名）");
-  if (m == 2) return F("模式C · 黑名单（不放行指定域名）");
-  return F("模式A · 开放全部外网");
-}
-
 // 首页：游戏启动器风格（左上问候 / 右上齿轮 / 右下按钮），背景纯内联 SVG，零额外请求
 void handleRoot() {
   // 客户端真的打开了门户 → 结束播种（转入正常转发），并顺手学习它的探测域名 Host
@@ -1160,6 +1220,10 @@ void handleRoot() {
     ".meta{font-size:11px;color:#8d97c8;opacity:.7;letter-spacing:.05em;line-height:1.8}"
     ".enter{min-width:220px;height:56px;padding:0 30px;border:1px solid rgba(190,205,255,.42);border-radius:10px;background:rgba(122,144,255,.14);color:#f2f5ff;font-size:16px;font-weight:500;letter-spacing:.12em;cursor:pointer;transition:background .2s,transform .2s}"
     ".enter:hover{background:rgba(138,160,255,.28);transform:translateY(-2px)}"
+    ".enter.off{opacity:.5;cursor:not-allowed;border-color:rgba(255,255,255,.12);background:rgba(255,255,255,.05)}"
+    ".enter.off:hover{background:rgba(255,255,255,.05);transform:none}"
+    ".notice{position:absolute;left:0;right:0;bottom:calc(clamp(24px,5vw,56px) + 74px);text-align:center;"
+    "font-size:13px;color:#fbbf24;letter-spacing:.04em;padding:0 16px}"
     ".curtain{display:none;position:fixed;inset:0;z-index:9;background:rgba(8,10,24,.94);align-items:center;justify-content:center;flex-direction:column}"
     ".curtain.on{display:flex}.curtain p{font-size:clamp(22px,4vw,32px);letter-spacing:.16em;font-weight:500}"
     ".bar{width:120px;height:2px;background:rgba(255,255,255,.16);margin-top:22px;overflow:hidden;border-radius:2px}"
@@ -1196,14 +1260,23 @@ void handleRoot() {
          "</div></div>"
          "<div class=\"bottom\"><div class=\"meta\">");
   s += hasUplink ? F("上级网络 · 已连接<br>") : F("上级网络 · 未连接<br>");
-  s += F("模式 "); s += modeName(effMode); s += F("<br>"); s += htmlEscape(effAp);
-  s += F("</div><button class=\"enter\" type=\"button\" id=\"go\">通往外部世界</button></div></div>"
+  s += F("云控 "); s += cloudOnline ? F("已同步") : (cloudUrl.length() ? F("离线·用缓存") : F("未启用"));
+  s += F("<br>使用权 "); s += cloudAuthorized ? F("已授权") : F("未授权");
+  s += F("<br>"); s += htmlEscape(effAp);
+  s += F("</div><div style=\"flex:1;display:flex;flex-direction:column;align-items:flex-end;gap:10px\">");
+  if (!cloudAuthorized)
+    s += F("<div class=\"notice\">暂无使用权，请联系管理员为本设备分配使用权。</div>");
+  s += F("<button class=\"enter"); s += cloudAuthorized ? F("") : F(" off");
+  s += F("\" type=\"button\" id=\"go\">通往外部世界</button></div></div>"
          "<div class=\"curtain\" id=\"cv\"><p>正在前往异世界...</p><div class=\"bar\"><i></i></div></div>"
          "<script>"
          "var h=new Date().getHours();"
          "document.getElementById('greet').textContent=h<6?'夜深了':h<11?'早上好':h<14?'中午好':h<18?'下午好':'晚上好';"
          "document.getElementById('gb').onclick=function(){document.getElementById('mn').classList.toggle('on')};"
-         "document.getElementById('go').onclick=function(){document.getElementById('cv').classList.add('on');setTimeout(function(){location.href='/go'},900)};"
+         "var auth="); s += cloudAuthorized ? F("1") : F("0");
+  s += F(";document.getElementById('go').onclick=function(){"
+         "if(!auth){alert('暂无使用权，请联系管理员为本设备分配使用权。');return;}"
+         "document.getElementById('cv').classList.add('on');setTimeout(function(){location.href='/go'},900)};"
          "</script></body></html>");
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "text/html; charset=utf-8", s);
@@ -1211,6 +1284,19 @@ void handleRoot() {
 
 // 放行 + 302 跳转到目标网址（这一步才真正开始放行）
 void handleGo() {
+  // ★ 服务端强校验：未获云端使用权时一律不放行（防止绕过首页按钮直接访问 /go）
+  if (!cloudAuthorized) {
+    cloudNeedSync = true;   // 顺带触发一次同步，也许管理员刚刚开通了
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "text/html; charset=utf-8", pageWrap("暂无使用权",
+      "<div class=\"card\"><h1 style=\"color:#fbbf24\">暂无使用权</h1>"
+      "<p>请联系管理员为本设备分配使用权。设备 ID 可在"
+      "<a href=\"/config#about\">设置 → 关于本设备</a>查看。</p>"
+      "<p style=\"color:#94a3b8;font-size:13px\">管理员在云端开通后，本设备会自动同步并解锁，"
+      "无需重启。</p><div class=\"btns\"><a class=\"btn sec\" href=\"/\">返回首页</a>"
+      "<a class=\"btn sec\" href=\"/config#cloud\">云控设置</a></div></div>"));
+    return;
+  }
   if (!hasUplink) {
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html; charset=utf-8", pageWrap("未配置上级 WiFi",
@@ -1223,10 +1309,9 @@ void handleGo() {
   if (!unlocked) {
     unlocked = true;
     for (int i = 0; i < DNS_PEND_MAX; i++) dnsPend[i].active = false;
-    logf("[CP] >>> 已放行 | 模式=%s | 白名单=%s | 黑名单=%s | 上级DNS=%s\n",
-         effMode == 1 ? "B" : (effMode == 2 ? "C" : "A"),
-         effMode == 1 ? (effAllow.length() ? effAllow.c_str() : "(自动=网址域名)") : "-",
-         effMode == 2 ? (effBlock.length() ? effBlock.c_str() : "(空)") : "-",
+    logf("[CP] >>> 已放行 | 白名单=%s | 黑名单=%s | 上级DNS=%s\n",
+         cloudAllow.length() ? cloudAllow.c_str() : "(空=不限制)",
+         cloudBlock.length() ? cloudBlock.c_str() : "(空)",
          dnsUpCount ? dnsUp[dnsUpIdx].toString().c_str() : "(无)");
     logf("[CP] 已放行上网；系统探测仍 302 到门户，CNA 弹窗保持不自动关\n");
   }
@@ -1263,33 +1348,29 @@ void handleConfig(const String& msg) {
   String b;
   if (msg.length()) { b += F("<div class=\"m\">"); b += htmlEscape(msg); b += F("</div>"); }
   b += F("<div class=\"card\"><h1>设置</h1>");
-  b += F("<div class=\"s\" style=\"margin-top:0\">当前生效：<b>"); b += htmlEscape(effUrl);
-  b += F("</b><br>模式："); b += modeName(effMode);
-  b += F("<br>配置来源："); b += usingSaved ? F("网页/串口保存（优先）") : F("固件出厂默认");
-  b += F("<br>上级 WiFi："); b += htmlEscape(effSta.length() ? effSta : String(F("（未填）")));
-  b += F("<br>上行状态："); b += hasUplink ? F("<b>已连接</b>") : F("<b>未连接</b>");
-  b += F("</div>");
 
+  // 左侧板块导航（纯前端 tab 切换，CNA 迷你浏览器禁 JS 时默认显示「基础」）
+  b += F("<div class=\"cfg\"><aside>"
+         "<a href=\"#basic\" class=\"on\" data-t=\"basic\">基础</a>"
+         "<a href=\"#net\" data-t=\"net\">网络</a>"
+         "<a href=\"#cloud\" data-t=\"cloud\">云控</a>"
+         "<a href=\"#about\" data-t=\"about\">关于本设备</a>"
+         "</aside><section>");
+
+  // ---- 板块 1：基础 ----
+  b += F("<div class=\"tab on\" id=\"tab-basic\">");
   b += F("<form method=\"post\" action=\"/save\">");
   b += F("<label>连上后要跳转的网站（http:// 或 https:// 开头）</label><input name=\"url\" value=\"");
   b += htmlEscape(effUrl); b += F("\">");
-  b += F("<label>放行模式（保存立即生效）</label><select name=\"mode\">");
-  b += F("<option value=\"0\""); if (effMode == 0) b += F(" selected"); b += F(">模式A：开放全部外网</option>");
-  b += F("<option value=\"1\""); if (effMode == 1) b += F(" selected"); b += F(">模式B：只放行指定域名及子域名</option>");
-  b += F("<option value=\"2\""); if (effMode == 2) b += F(" selected"); b += F(">模式C：不放行指定域名（屏蔽名单）</option>");
-  b += F("</select>");
-  b += F("<label>放行域名（仅模式B；多个英文逗号隔开；留空＝自动用跳转网址的域名）</label>");
-  b += F("<input name=\"allow\" placeholder=\"例如 a.com,cdn.b.com\" value=\""); b += htmlEscape(effAllow); b += F("\">");
-  b += F("<label>屏蔽域名（仅模式C；多个英文逗号隔开；这些网站打不开）</label>");
-  b += F("<input name=\"block\" placeholder=\"例如 youtube.com,facebook.com\" value=\""); b += htmlEscape(effBlock); b += F("\">");
   b += F("<label>热点名（改了要重启板子）</label><input name=\"ap\" value=\""); b += htmlEscape(effAp); b += F("\">");
-  b += F("<button class=\"btn\" type=\"submit\">保存</button></form>");
+  b += F("<div class=\"s\">DNS 放行名单由云端按设备 ID 统一下发，本机不再配置模式；见「云控」板块。</div>");
+  b += F("<div class=\"btns\"><button class=\"btn\" type=\"submit\">保存</button></div></form>");
+  b += F("</div>");
 
-  // WiFi 配网区：扫描附近网络并列出，点一个填密码
-  b += F("<h2>上级 WiFi 配网（2.4G）</h2>");
-  b += F("<p style=\"color:#94a3b8;font-size:13px;margin:0 0 8px\">");
-  b += htmlEscape(effSta.length() ? ("当前上级：" + effSta) : "尚未配置上级 WiFi");
-  b += F("</p>");
+  // ---- 板块 2：网络（上级 WiFi 配网）----
+  b += F("<div class=\"tab\" id=\"tab-net\">");
+  b += F("<p class=\"kv\">");
+  b += htmlEscape(effSta.length() ? ("当前上级：" + effSta) : "尚未配置上级 WiFi"); b += F("</p>");
   if (scanCount > 0) {
     for (int i = 0; i < scanCount; i++) {
       String ssid = scanList[i].ssid;
@@ -1303,24 +1384,73 @@ void handleConfig(const String& msg) {
   } else {
     b += F("<div class=\"btns\"><a class=\"btn\" href=\"/wifiscan\">扫描附近 WiFi</a></div>");
   }
-
-  // 手动输入 SSID（扫不到、隐藏网络、双频合一只显示主名等都可用）
   b += F("<form method=\"get\" action=\"/wifiset\">");
-  b += F("<label>或手动输入 WiFi 名称（扫不到 / 隐藏网络 / 双频合一主名都可用）</label>");
+  b += F("<label>或手动输入 WiFi 名称</label>");
   b += F("<input name=\"ssid\" maxlength=\"32\" placeholder=\"例如 MyWiFi_2G\">");
-  b += F("<button class=\"btn sec\" type=\"submit\">下一步：输入密码</button></form>");
+  b += F("<div class=\"btns\"><button class=\"btn sec\" type=\"submit\">下一步：输入密码</button></div></form>");
+  b += F("</div>");
 
-  b += F("<h2>其它</h2><div class=\"btns\">");
-  b += F("<form method=\"post\" action=\"/reboot\"><button class=\"btn sec\" type=\"submit\">重启板子（改了热点名才需要）</button></form>");
+  // ---- 板块 3：云控 ----
+  b += F("<div class=\"tab\" id=\"tab-cloud\">");
+  b += F("<div class=\"kv\">状态：<span class=\"dot\" style=\"background:");
+  b += cloudOnline ? F("#22c55e") : F("#f59e0b"); b += F("\"></span><b>");
+  b += cloudOnline ? F("已同步") : (cloudUrl.length() ? F("离线（用缓存名单）") : F("未启用"));
+  b += F("</b><br>上次同步：");
+  b += cloudLastSync ? String((millis() - cloudLastSync) / 1000) + F(" 秒前") : F("从未");
+  if (cloudLastError.length()) { b += F("<br><span style=\"color:#fca5a5\">错误："); b += htmlEscape(cloudLastError); b += F("</span>"); }
+  b += F("</div>");
+  b += F("<form method=\"post\" action=\"/cloudsave\">");
+  b += F("<label>云控接口地址（GET，返回 JSON；留空＝禁用云控）</label>");
+  b += F("<input name=\"curl\" placeholder=\"https://your.domain/config\" value=\""); b += htmlEscape(cloudUrl); b += F("\">");
+  b += F("<div class=\"s\">请求格式：<b>&lt;地址&gt;?dev=&lt;设备ID&gt;</b><br>"
+         "返回：{\"allow\":\"a.com,b.com\",\"block\":\"x.com\",\"url\":\"https://…\"}<br>"
+         "allow 留空＝不限制；block 始终优先。每 5 分钟自动同步，失败沿用缓存。</div>");
+  b += F("<div class=\"btns\"><button class=\"btn\" type=\"submit\">保存地址</button>"
+         "</form><form method=\"post\" action=\"/cloudsync\">"
+         "<button class=\"btn sec\" type=\"submit\">立即同步</button></form></div>");
+  b += F("<div class=\"kv\" style=\"margin-top:10px\">当前白名单：<b>");
+  b += cloudAllow.length() ? htmlEscape(cloudAllow) : F("（空＝不限制）");
+  b += F("</b><br>当前黑名单：<b>");
+  b += cloudBlock.length() ? htmlEscape(cloudBlock) : F("（空）");
+  b += F("</b></div>");
+  b += F("</div>");
+
+  // ---- 板块 4：关于本设备 ----
+  b += F("<div class=\"tab\" id=\"tab-about\">");
+  b += F("<div class=\"kv\">芯片型号：<b>"); b += ESP.getChipModel(); b += F("</b><br>");
+  b += F("硬件版本（Chip Revision）：<b>rev"); b += String(ESP.getChipRevision()); b += F("</b><br>");
+  b += F("CPU 核心：<b>"); b += String(ESP.getChipCores()); b += F(" 核 @ "); b += String(ESP.getCpuFreqMHz()); b += F(" MHz</b><br>");
+  b += F("Flash 容量：<b>"); b += String(ESP.getFlashChipSize() / (1024 * 1024)); b += F(" MB</b><br>");
+  b += F("空闲内存：<b>"); b += String(ESP.getFreeHeap() / 1024); b += F(" KB</b><br>");
+  b += F("软件版本：<b>"); b += F(FW_VERSION); b += F("</b>");
+  if (otaVersion.length()) {
+    b += F("<br>云端最新：<b>"); b += htmlEscape(otaVersion); b += F("</b>");
+    if (otaVersion != FW_VERSION && otaUrl.length())
+      b += F(" <span style=\"color:#fbbf24\">（可升级）</span>");
+  }
+  b += F("</div>");
+  b += F("<label>设备唯一标识符（云控区分设备用，复制给云端）</label>");
+  b += F("<div class=\"idbox\">"); b += deviceId; b += F("</div>");
+  b += F("<div class=\"btns\">");
+  if (otaUrl.length())
+    b += F("<form method=\"post\" action=\"/ota\"><button class=\"btn sec\" type=\"submit\">立即升级固件（OTA）</button></form>");
+  b += F("<form method=\"post\" action=\"/reboot\"><button class=\"btn sec\" type=\"submit\">重启板子</button></form>");
   if (unlocked)
-    b += F("<form method=\"post\" action=\"/lock\"><button class=\"btn sec\" type=\"submit\">锁回门户（停止放行）</button></form>");
+    b += F("<form method=\"post\" action=\"/lock\"><button class=\"btn sec\" type=\"submit\">锁回门户</button></form>");
   b += F("<form method=\"post\" action=\"/reset\"><button class=\"btn warn\" type=\"submit\">恢复出厂默认</button></form>");
   b += F("</div>");
-
-  b += F("<div class=\"s\">网址/模式/放行域/屏蔽域保存后<b>立即生效</b>，断电不丢。<br>");
-  b += F("模式B/C 是 <b>DNS 层软限制</b>：挡住输网址访问，挡不住直连 IP 或客户端自带 DoH。<br>");
-  b += F("上级 WiFi 密码以明文存在板子 NVS 里，本设备仅供本地演示用途。</div>");
+  b += F("<div class=\"s\">DNS 白/黑名单是软限制：挡不住直连 IP、客户端自带 DoH、已缓存解析。"
+         "硬隔离请在上级网络做。WiFi 密码明文存在本机 NVS，仅供本地演示。</div>");
   b += F("</div>");
+
+  b += F("</section></div></div>");
+  // tab 切换脚本（内联少量 JS；无 JS 时基础板块仍可用）
+  b += F("<script>(function(){var as=document.querySelectorAll('.cfg aside a'),"
+         "ts=document.querySelectorAll('.tab');function show(t){as.forEach(function(a){"
+         "a.classList.toggle('on',a.dataset.t===t)});ts.forEach(function(d){"
+         "d.classList.toggle('on',d.id==='tab-'+t)})}as.forEach(function(a){"
+         "a.onclick=function(e){e.preventDefault();show(a.dataset.t)}});"
+         "var h=location.hash.replace('#','');if(h)show(h)})();</script>");
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "text/html; charset=utf-8", pageWrap("设置", b));
 }
@@ -1435,7 +1565,7 @@ void handleWifiResult() {
   }
 
   if (ok) {   // ★ 连上才算配好：落盘 + 切入 L2 透明桥；重连交给受控直连（不驱动层扫描）
-    saveConfig(effUrl, effAp, attemptSsid, attemptPass, effMode, effAllow, effBlock);
+    saveConfig(effUrl, effAp, attemptSsid, attemptPass);
     WiFi.setAutoReconnect(false);   // 见文件头说明：驱动层自动重连会全信道扫描挤掉 AP 信标
     hasUplink = true; attemptActive = false;
     bridgeEnter();
@@ -1500,7 +1630,7 @@ void handleWifiForce() {
     return;
   }
   // 落盘（即使没连上），后台由 uplinkTick 受控直连持续重试
-  saveConfig(effUrl, effAp, attemptSsid, attemptPass, effMode, effAllow, effBlock);
+  saveConfig(effUrl, effAp, attemptSsid, attemptPass);
   consecAuthFail = 0;
   WiFi.setAutoReconnect(false);  // 后台重试交给 uplinkTick 的受控直连，不驱动层扫描
   uplinkRetryAt = millis() + 30000UL;   // 30s 后受控直连重试一次（带已知信道，不挤 AP）
@@ -1549,7 +1679,8 @@ void handleLogs() {
   b += F("<meta http-equiv=\"refresh\" content=\"3\">");
   b += F("<div class=\"card\"><h1>日志</h1>");
   b += F("<p style=\"color:#94a3b8;font-size:13px;margin:0 0 10px\">上行：<b>");
-  b += hasUplink ? F("已连接") : F("未连接"); b += F("</b> · 模式："); b += modeName(effMode);
+  b += hasUplink ? F("已连接") : F("未连接"); b += F("</b> · 云控：");
+  b += cloudOnline ? F("已同步") : F("未同步");
   b += F(" · 每 3 秒自动刷新</p><pre>");
   String snap = logBufSnapshot();
   b += htmlEscape(snap.length() ? snap : String(F("（暂无日志）")));
@@ -1558,6 +1689,164 @@ void handleLogs() {
   b += F("<a class=\"btn sec\" href=\"/config\">设置</a></div>");
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "text/html; charset=utf-8", pageWrap("日志", b));
+}
+
+// ===================== 云控配置拉取 / OTA =====================
+// 轻量 JSON 字段提取：从响应体里找 "key": 后的字符串值（支持转义的简化处理）。
+// 不引 ArduinoJSON：省 flash/heap，且云控返回格式固定简单。
+static bool jsonGetString(const String& body, const char* key, String& out) {
+  String needle = String("\"") + key + "\"";
+  int p = body.indexOf(needle);
+  if (p < 0) return false;
+  p = body.indexOf(':', p + needle.length());
+  if (p < 0) return false;
+  p++;
+  while (p < body.length() && isspace((unsigned char)body[p])) p++;
+  if (p >= body.length() || body[p] != '"') {
+    // 布尔 / 数字 / null 也当字符串取到分隔符（用于 authorized:true）
+    int e = p;
+    while (e < body.length() && body[e] != ',' && body[e] != '}' && body[e] != '\n') e++;
+    out = body.substring(p, e); out.trim();
+    return true;
+  }
+  p++;
+  String val;
+  while (p < body.length()) {
+    char c = body[p++];
+    if (c == '"') break;
+    if (c == '\\' && p < body.length()) {
+      char n = body[p++];
+      if (n == 'n') val += '\n'; else if (n == 'r') val += '\r';
+      else if (n == 't') val += '\t'; else val += n;
+    } else val += c;
+  }
+  out = val;
+  return true;
+}
+// 提取布尔：兼容 true / "true" / 1 / "1"
+static bool jsonGetBool(const String& body, const char* key, bool def) {
+  String v;
+  if (!jsonGetString(body, key, v)) return def;
+  v.toLowerCase();
+  return (v == "true" || v == "1" || v == "yes" || v == "on");
+}
+
+void cloudSyncNow(bool manual) {
+  if (!cloudUrl.length()) {
+    cloudLastError = "未配置云控地址";
+    if (manual) logf("[CLOUD] 未配置云控地址，跳过同步\n");
+    return;
+  }
+  if (!hasUplink) {
+    cloudLastError = "上级 WiFi 未连接";
+    if (manual) logf("[CLOUD] 上级未连接，跳过同步\n");
+    return;
+  }
+  // 拼 ?dev=<ID>（地址已带 ? 则用 &）
+  String url = cloudUrl;
+  url += (url.indexOf('?') >= 0 ? "&dev=" : "?dev=");
+  url += deviceId;
+
+  String body;
+  int code = -1;
+  HTTPClient http;
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  bool https = url.startsWith("https://");
+  if (https) { secure.setInsecure(); http.setConnectTimeout(4000); http.setTimeout(6000); if (!http.begin(secure, url)) code = -1; }
+  else { http.setConnectTimeout(4000); http.setTimeout(6000); if (!http.begin(plain, url)) code = -1; }
+  if (code != -1) {
+    code = http.GET();
+    if (code == 200) { body = http.getString(); if (body.length() > 4096) body = body.substring(0, 4096); }
+    http.end();
+  }
+
+  if (code != 200) {
+    cloudOnline = false;
+    cloudLastError = String("HTTP ") + code + " (" + (https ? "HTTPS" : "HTTP") + ")";
+    logf("[CLOUD] 同步失败：%s | 沿用缓存名单（%s）\n", cloudLastError.c_str(),
+         cloudAuthorized ? "已授权" : "未授权");
+    return;
+  }
+
+  // 解析 JSON（失败字段保留旧值，避免云端漏写某字段把配置清空）
+  String allow, block, urlNew, ver, fw, fwurl;
+  bool auth = jsonGetBool(body, "authorized", cloudAuthorized);
+  bool hasAllow = jsonGetString(body, "allow", allow);
+  bool hasBlock = jsonGetString(body, "block", block);
+  bool hasUrl   = jsonGetString(body, "url",   urlNew);
+  jsonGetString(body, "version", ver);
+  jsonGetString(body, "fw",      fw);
+  jsonGetString(body, "fwurl",   fwurl);
+
+  bool prevAuth = cloudAuthorized;
+  cloudAuthorized = auth;
+  if (hasAllow) cloudAllow = allow;
+  if (hasBlock) cloudBlock = block;
+  if (hasUrl && validUrl(urlNew)) effUrl = urlNew;
+  publishCloudLists();
+  if (fw.length()) otaVersion = fw;
+  if (fwurl.length() && validUrl(fwurl)) otaUrl = fwurl;
+
+  cloudOnline = true;
+  cloudLastSync = millis();
+  cloudLastError = "";
+
+  // 授权被撤销 → 立即收回放行（安全：管理员停用设备时马上生效）
+  if (prevAuth && !cloudAuthorized && unlocked) {
+    unlocked = false; proved = false;
+    for (int i = 0; i < DNS_PEND_MAX; i++) dnsPend[i].active = false;
+    logf("[CLOUD] 使用权已被云端撤销，已锁回门户\n");
+  }
+  saveCloudConfig();
+  logf("[CLOUD] 同步成功 | 使用权=%s | 白名单=%s | 黑名单=%s | 固件=%s%s\n",
+       cloudAuthorized ? "已授权" : "未授权",
+       cloudAllow.length() ? cloudAllow.c_str() : "(空=不限制)",
+       cloudBlock.length() ? cloudBlock.c_str() : "(空)",
+       otaVersion.length() ? otaVersion.c_str() : "(未下发)",
+       (!prevAuth && cloudAuthorized) ? " | ★刚获授权，已解锁" : "");
+  if (!prevAuth && cloudAuthorized)
+    logf("[CLOUD] 本设备已获使用权，首页「通往外部世界」按钮现已可用\n");
+}
+
+bool otaStart(const String& url) {
+  if (!hasUplink) { logf("[OTA] 上级未连接，无法升级\n"); return false; }
+  logf("[OTA] 开始下载固件：%s\n", url.c_str());
+  HTTPClient http;
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  bool https = url.startsWith("https://");
+  if (https) { secure.setInsecure(); http.setConnectTimeout(5000); http.setTimeout(15000); http.begin(secure, url); }
+  else { http.setConnectTimeout(5000); http.setTimeout(15000); http.begin(plain, url); }
+  int code = http.GET();
+  if (code != 200) {
+    logf("[OTA] 下载失败 HTTP %d，取消升级\n", code);
+    http.end();
+    return false;
+  }
+  int size = http.getSize();
+  Stream* stream = http.getStreamPtr();   // 真机签名返回 NetworkClient*，其基类是 Stream
+  if (size <= 0 || !stream || !Update.begin(size)) {
+    logf("[OTA] 固件大小非法(%d)或 Flash 空间不足，取消升级（错误码 %d）\n", size, (int)Update.getError());
+    http.end();
+    return false;
+  }
+  size_t written = Update.writeStream(*stream);
+  if ((int)written != size) {
+    logf("[OTA] 写入不完整 %u/%d，取消升级\n", (unsigned)written, size);
+    Update.abort(); http.end();
+    return false;
+  }
+  if (!Update.end(true)) {
+    logf("[OTA] 固件校验失败（错误码 %d），取消升级\n", (int)Update.getError());
+    http.end();
+    return false;
+  }
+  http.end();
+  logf("[OTA] 固件写入成功（%u 字节），即将重启…\n", (unsigned)written);
+  delay(200);
+  ESP.restart();
+  return true;   // 正常不会走到这里
 }
 
 // ===================== DNS 转发核心（已验证稳定）=====================
@@ -1718,7 +2007,7 @@ void dnsTask(void* /*arg*/) {
     int qend = dnsQuestionC(q, n, host, sizeof(host));
     if (qend <= 0) continue;
     uint16_t qtype = dnsQType(q, qend);
-    uint8_t act = dnsActionC(host, unlocked, effMode);
+    uint8_t act = dnsActionC(host, unlocked && cloudAuthorized, allowSnap, blockSnap);
     if (act == DNS_FORWARD && qtype == 28) act = DNS_LOCAL;   // NAPT 只转 IPv4，逼客户端用 A
     // ★ 客户端播种（借鉴 XDFWeb）：新设备接入后，前 N 条查询（或 M 秒内）强制答成门户 IP，
     //   保证各厂商「猜不到的探针域名」也一定看到门户 → 系统必然弹窗。设备一旦真访问了门户
@@ -2000,34 +2289,33 @@ void runCommand(String line) {
   if (line.startsWith("SET URL=")) {
     String v = line.substring(8); v.trim();
     if (!validUrl(v)) { Serial.println(F("[CFG] ERR 网址不合法")); return; }
-    saveConfig(v, effAp, effSta, effPass, effMode, effAllow, effBlock);
+    saveConfig(v, effAp, effSta, effPass);
     logf("[CFG] OK 网址已改为 %s\n", effUrl.c_str());
-  } else if (line.startsWith("SET MODE=")) {
-    String v = line.substring(9); v.trim();
-    if (v != "0" && v != "1" && v != "2") { Serial.println(F("[CFG] ERR 模式只能是 0/1/2")); return; }
-    int m = v == "1" ? 1 : (v == "2" ? 2 : 0);
-    saveConfig(effUrl, effAp, effSta, effPass, m, effAllow, effBlock);
-    logf("[CFG] OK 模式=%d 立即生效\n", effMode);
-  } else if (line.startsWith("SET ALLOW=")) {
-    String v = line.substring(10); v.trim();
-    if (!safeField(v, 200)) { Serial.println(F("[CFG] ERR 放行域名非法")); return; }
-    saveConfig(effUrl, effAp, effSta, effPass, effMode, v, effBlock);
-    logf("[CFG] OK 放行域名=%s\n", v.length() ? v.c_str() : "(自动)");
-  } else if (line.startsWith("SET BLOCK=")) {
-    String v = line.substring(10); v.trim();
-    if (!safeField(v, 200)) { Serial.println(F("[CFG] ERR 屏蔽域名非法")); return; }
-    saveConfig(effUrl, effAp, effSta, effPass, effMode, effAllow, v);
-    logf("[CFG] OK 屏蔽域名=%s\n", v.length() ? v.c_str() : "(空)");
   } else if (line.startsWith("SET STA=")) {
     String v = line.substring(8); v.trim();
     if (!v.length() || !safeField(v, 32)) { Serial.println(F("[CFG] ERR 上级 WiFi 名非法")); return; }
-    saveConfig(effUrl, effAp, v, effPass, effMode, effAllow, effBlock);
+    saveConfig(effUrl, effAp, v, effPass);
     logf("[CFG] OK 上级 WiFi 名=%s\n", effSta.c_str()); forceUplinkRetry();
   } else if (line.startsWith("SET PASS=")) {
     String v = line.substring(9);
     if (!v.length() || !safeField(v, 63)) { Serial.println(F("[CFG] ERR 上级密码非法")); return; }
-    saveConfig(effUrl, effAp, effSta, v, effMode, effAllow, effBlock);
+    saveConfig(effUrl, effAp, effSta, v);
     logf("[CFG] OK 上级密码=%u 位\n", (unsigned)effPass.length()); forceUplinkRetry();
+  } else if (line.startsWith("SET CLOUD=")) {
+    String v = line.substring(10); v.trim();
+    if (v.length() && !validUrl(v)) { Serial.println(F("[CFG] ERR 云控地址需 http(s):// 开头")); return; }
+    if (v.length() > CLOUD_URL_MAX) { Serial.println(F("[CFG] ERR 云控地址过长")); return; }
+    cloudUrl = v; saveCloudConfig();
+    logf("[CFG] OK 云控地址=%s（%s）\n", v.length() ? v.c_str() : "(已禁用)", v.length() ? "下次同步生效" : "清空");
+    if (v.length()) cloudSyncNow(true);
+  } else if (line == "SYNC") {
+    cloudSyncNow(true);
+  } else if (line == "OTA" || line.startsWith("OTA=")) {
+    String url = line.startsWith("OTA=") ? line.substring(4) : "";
+    url.trim();
+    if (!url.length()) url = otaUrl;   // 用云端下发的固件地址
+    if (!url.length() || !validUrl(url)) { Serial.println(F("[CFG] ERR 没有固件地址：先云控同步或 OTA=<url>")); return; }
+    otaStart(url);
   } else if (line == "RETRY") {
     forceUplinkRetry();
   } else if (line == "APCH=auto" || line == "APCH=fixed" || line == "APCH") {
@@ -2041,11 +2329,16 @@ void runCommand(String line) {
            apAutoChannel ? "自动跟随(0)" : "手动固定", apRuntimeChannel());
     }
   } else if (line == "SHOW" || line == "WIFI") {
-    logf("[CFG] URL=%s | 模式=%s | 放行=%s | 屏蔽=%s | AP=%s | STA=%s | 来源=%s\n",
-         effUrl.c_str(), modeName(effMode).c_str(),
-         effAllow.length() ? effAllow.c_str() : "(自动=网址域名)",
-         effBlock.length() ? effBlock.c_str() : "(空)",
-         effAp.c_str(), effSta.c_str(), usingSaved ? "网页" : "出厂");
+    logf("[CFG] 设备ID=%s | 固件=%s | 硬件=%s rev%d\n",
+         deviceId, FW_VERSION, ESP.getChipModel(), (int)ESP.getChipRevision());
+    logf("[CFG] URL=%s | AP=%s | STA=%s | 来源=%s\n",
+         effUrl.c_str(), effAp.c_str(), effSta.c_str(), usingSaved ? "网页" : "出厂");
+    logf("[CFG] 云控=%s | 状态=%s | 白名单=%s | 黑名单=%s | 可升级=%s\n",
+         cloudUrl.length() ? cloudUrl.c_str() : "(未启用)",
+         cloudOnline ? "已连接" : (cloudUrl.length() ? "离线(用缓存)" : "未启用"),
+         cloudAllow.length() ? cloudAllow.c_str() : "(空=不限制)",
+         cloudBlock.length() ? cloudBlock.c_str() : "(空)",
+         otaVersion.length() ? otaVersion.c_str() : "(无)");
     logf("[CFG] 最近断开：%u - %s | %s\n", lastDisconnectReason, lastDisconnectName,
          wifiReasonHint(lastDisconnectName));
     uplinkLog("[CFG] 上级 WiFi 实时状态");
@@ -2087,9 +2380,9 @@ void runCommand(String line) {
   } else if (line == "REBOOT") {
     logf("[CFG] 重启中…\n"); delay(200); ESP.restart();
   } else if (line.length()) {
-    Serial.println(F("[CFG] 命令: SET URL= | SET MODE=0|1|2 | SET ALLOW= | SET BLOCK= |"
-                     " SET STA= | SET PASS= | SHOW | SCAN | RETRY | LOCK | LOG=1|0 |"
-                     " SEED=1|0|? | RESET | REBOOT"));
+    Serial.println(F("[CFG] 命令: SET URL= | SET STA= | SET PASS= | SET CLOUD=<url>(空=禁用) |"
+                     " SYNC(立即云控同步) | OTA(按云控固件地址升级) | OTA=<url> |"
+                     " SHOW | SCAN | RETRY | LOCK | LOG=1|0 | SEED=1|0|? | RESET | REBOOT"));
   }
 }
 void handleSerial() {
@@ -2107,8 +2400,15 @@ void handleSerial() {
 void setup() {
   Serial.begin(115200);
   logBuf[0] = 0; logLen = 0;
-  logf("\n[CP] 极简门户 v2 启动\n");
+  logf("\n[CP] 云控门户 %s 启动\n", FW_VERSION);
+  // 设备唯一 ID = 前缀 + efuse MAC（12 位十六进制，出厂恒定）
+  {
+    uint64_t mac = ESP.getEfuseMac();
+    snprintf(deviceId, sizeof(deviceId), "%s%012llX", DEVICE_ID_PREFIX, (unsigned long long)mac);
+  }
   loadConfig();
+  logf("[CP] 设备唯一 ID=%s | 固件=%s | 硬件=%s rev%d\n",
+       deviceId, FW_VERSION, ESP.getChipModel(), (int)ESP.getChipRevision());
   logf("[CP] 生效上级 WiFi：SSID=\"%s\" 密码长度=%u | 来源=%s\n",
        effSta.c_str(), (unsigned)effPass.length(),
        usingSaved ? "NVS(网页/串口保存)" : "固件出厂默认");
@@ -2218,30 +2518,47 @@ void setup() {
   web.on("/config", HTTP_GET, []() { handleConfig(""); });
   web.on("/save", HTTP_POST, []() {
     String oldSta = effSta, oldPass = effPass;
-    String u     = web.arg("url");   u.trim();
-    String ap    = web.arg("ap");    ap.trim();
-    String sta   = web.arg("sta");   sta.trim();
-    String p     = web.arg("pass");
-    String allow = web.arg("allow"); allow.trim();
-    String block = web.arg("block"); block.trim();
-    String modeS = web.arg("mode");  modeS.trim();
-    if (!sta.length()) sta = effSta;     // 浏览器常清空未改字段，留空＝保持当前值
+    String u   = web.arg("url"); u.trim();
+    String ap  = web.arg("ap");  ap.trim();
+    String sta = web.arg("sta"); sta.trim();
+    String p   = web.arg("pass");
+    if (!sta.length()) sta = effSta;
     if (!p.length())   p = effPass;
-    int mode = (modeS == "1") ? 1 : (modeS == "2" ? 2 : 0);
     if (!validUrl(u) || !safeField(ap, 32) || !safeField(sta, 32) ||
-        !safeField(p, 63) || !safeField(allow, 200) || !safeField(block, 200) || ap.length() == 0) {
+        !safeField(p, 63) || ap.length() == 0) {
       web.send(400, "text/plain; charset=utf-8",
                "参数不合法：网址需 http(s)://；热点名不能为空；字段不能含引号/反斜杠/控制字符。");
       return;
     }
-    saveConfig(u, ap, sta, p, mode, allow, block);
+    saveConfig(u, ap, sta, p);
     bool wifiChanged = (sta != oldSta || p != oldPass);
-    logf("[CFG] 网页保存 URL=%s 模式=%d 放行=%s 屏蔽=%s\n",
-         effUrl.c_str(), effMode, effAllow.c_str(), effBlock.c_str());
+    logf("[CFG] 网页保存 URL=%s AP=%s\n", effUrl.c_str(), effAp.c_str());
     if (wifiChanged) { logf("[CFG] 上级 WiFi 已改，立即重连\n"); forceUplinkRetry(); }
     handleConfig(wifiChanged
       ? "已保存：上级 WiFi 已立即重连，看日志/串口确认；仅改了热点名才需要重启。"
-      : "已保存：网址/模式/放行域/屏蔽域立即生效；若改了热点名，请点「重启板子」。");
+      : "已保存：网址立即生效；若改了热点名，请点「重启板子」。");
+  });
+  web.on("/cloudsave", HTTP_POST, []() {
+    String v = web.arg("curl"); v.trim();
+    if (v.length() && (!validUrl(v) || v.length() > CLOUD_URL_MAX)) {
+      web.send(400, "text/plain; charset=utf-8", "云控地址不合法：需 http(s):// 开头且不超过 192 字符。");
+      return;
+    }
+    cloudUrl = v; saveCloudConfig();
+    logf("[CFG] 云控地址已保存=%s\n", v.length() ? v.c_str() : "(禁用)");
+    if (v.length()) cloudSyncNow(true);
+    handleConfig(v.length() ? "云控地址已保存并尝试同步，见下方状态。" : "云控已禁用，使用上次缓存的名单。");
+  });
+  web.on("/cloudsync", HTTP_POST, []() {
+    cloudSyncNow(true);
+    handleConfig(cloudOnline ? "云控同步成功，名单已更新。" : ("云控同步失败：" + cloudLastError));
+  });
+  web.on("/ota", HTTP_POST, []() {
+    if (!otaUrl.length()) { handleConfig("没有可升级的固件地址：请先云控同步。"); return; }
+    handleConfig("开始 OTA 升级，请勿断电；约 1 分钟内板子会自动重启。串口看进度。");
+    // 延迟触发：先让 HTTP 响应发出去，再同步升级（升级会长时间占用 CPU）
+    delay(200);
+    otaStart(otaUrl);
   });
   web.on("/wifiscan", handleWifiScan);
   web.on("/wifiset", handleWifiSet);
@@ -2278,17 +2595,26 @@ void setup() {
   });
 
   web.begin();
-  logf("[CP] 就绪 | AP=%s | 上行=%s | 模式=%s | TARGET=%s | 配置=%s\n",
-       effAp.c_str(), hasUplink ? "OK" : "无", modeName(effMode).c_str(),
+  logf("[CP] 就绪 | AP=%s | 上行=%s | 云控=%s | TARGET=%s | 配置=%s\n",
+       effAp.c_str(), hasUplink ? "OK" : "无",
+       cloudUrl.length() ? cloudUrl.c_str() : "(未启用)",
        effUrl.c_str(), usingSaved ? "网页" : "出厂");
-  logf("[CP] 浏览器打开 http://%s （启动器首页；右上角齿轮=设置/日志）\n",
+  logf("[CP] 浏览器打开 http://%s （启动器首页；右上角齿轮=设置/日志/云控/关于本设备）\n",
        apIP.toString().c_str());
+  // 有上行 + 配了云控地址：启动后立即拉一次（非阻塞连接建立，拉取在 loop 空闲做）
+  if (hasUplink && cloudUrl.length()) cloudSyncNow(false);
 }
 
 void loop() {
   uplinkTick();
   web.handleClient();
   handleSerial();
+  // 云控同步：刚拿到上行 IP（needSync）或距上次同步超过 5 分钟 → 拉一次。
+  // 拉取本身阻塞几十~几百 ms，低频且不在 DNS 热路径，不影响转发。
+  if (hasUplink && cloudUrl.length() && (cloudNeedSync || millis() - cloudLastSync >= CLOUD_SYNC_MS)) {
+    cloudNeedSync = false;
+    cloudSyncNow(false);
+  }
   // ★ 对齐官方固件：handleClient() 非阻塞，没延时 core1 会疯狂空转，
   //   和 lwIP/NAPT 数据转发抢 CPU → 延迟飙升。让出 2ms，吞吐反而更高。
   delay(2);
