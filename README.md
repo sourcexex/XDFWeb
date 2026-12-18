@@ -28,8 +28,8 @@
 3. 首次使用：通过串口 `SET CLOUD=<url>` 写入云控接口地址，设备立即同步。
 4. 云端没有该设备时会自动建档、**默认关闭使用权**；首页按钮灰显并提示
    "暂无使用权，请联系管理员为本设备分配使用权。"
-5. 管理员在云端管理页勾选授权并配置白/黑名单 → 设备每 5 分钟自动解锁，无需重启。
-6. 有使用权后点「通往外部世界」→ 解锁 DNS 并 302 跳到目标网址。
+5. 管理员在云端管理台配置授权、跳转网址、白/黑名单 → 设备每 5 分钟自动同步，无需重启。
+6. 有使用权后点「通往外部世界」→ 解锁 DNS 并 302 跳到云端下发的网址。
 
 ## 云控接口
 
@@ -53,8 +53,8 @@
 | `authorized` | 使用权开关，`false` 时设备禁止放行/跳外网（默认） |
 | `allow` | 白名单（逗号分隔域名及子域名）；空 = 不限制 |
 | `block` | 黑名单（始终优先）；空 = 不屏蔽 |
-| `url` | 放行后跳转目标（可选） |
-| `fw` / `fwurl` | 最新固件版本/地址（可选，用于 OTA） |
+| `url` | 放行后跳转目标，云端配置，本地不设置 |
+| `fw` / `fwurl` | 最新固件版本/地址；管理台上传固件后自动发布到 `/fw.bin` |
 
 判定顺序：未授权 → 全劫持；已授权 + 探测域名 → 本地应答（保持 CNA 弹窗）；
 命中黑名单 → NXDOMAIN；白名单非空且不在名单 → NXDOMAIN；其余 → 真实转发。
@@ -63,39 +63,42 @@
 
 ### 云端部署
 
-`cloudflare-worker.js` 是一份可直接部署的 Cloudflare Workers / EdgeOne 边缘函数示例：
+`cloudflare-worker.js` 是完整的单文件云控服务（设备配置 + 跳转网址 + 固件 OTA + 管理台）。
 
-1. 建 KV 命名空间，绑定变量名 `DEVICE_KV`；把脚本里的 `ADMIN_KEY` 改成随机强密码。
-2. Cloudflare：贴进 Worker 编辑器部署；EdgeOne：替换脚本里 `kvGet/kvPut/kvList` 为其 KV API。
-3. 管理页：`https://<域名>/admin?key=<ADMIN_KEY>`，可看设备列表、勾选授权、改名单。
+1. Cloudflare 建 KV 命名空间，Worker 绑定变量名 `DEVICE_KV`。
+2. 改脚本里的 `ADMIN_KEY` 为随机强密码，贴进 Worker 编辑器部署。
+3. 管理台：`https://<域名>/admin?key=<ADMIN_KEY>`。可授权设备、改跳转网址/名单、
+   上传固件并发布、设置全局默认跳转网址、导出备份。
 4. 把 `https://<域名>/config` 通过串口 `SET CLOUD=<url>` 写入设备。
+
+接口：`GET /config?dev=ID`（设备拉取）、`GET /fw.bin`（固件下载）、
+`POST /admin/set`、`POST /admin/upload?fw=版本`、`POST /admin/global`、`GET /admin/export`。
 
 ## 设置界面
 
 首页右上齿轮打开悬浮设置窗（直接访问 `/config` 也可以）：
 
-- **基础**：跳转网址、热点名
-- **网络**：扫描 / 手动配网上级 WiFi
+- **网络**：热点名、扫描 / 手动配网上级 WiFi
 - **关于本设备**：芯片、软件版本、CPU/Flash/内存、设备 ID、日志与 OTA 升级入口
 
-云控地址、名单与同步状态不在界面展示，用串口 `SET CLOUD=<url>` / `SYNC` / `SHOW` 管理。
+云控地址、跳转网址、名单与同步状态不在界面展示，用串口 `SET CLOUD=<url>` / `SYNC` / `SHOW` 管理。
 
 ## OTA
 
-云端下发 `fwurl` 后，「关于本设备」板块出现「升级固件」按钮；
+在云端管理台上传 `.bin` 并填版本号，固件自动发布到 `/fw.bin`，设备下次同步出现「升级固件」按钮。
 串口也可 `OTA`（用云端下发地址）或 `OTA=<url>`（临时指定）。升级流程：
 HTTPS 下载 → 校验大小 → 写入 Flash → 重启。期间请勿断电。
 
 ## 配置与持久化
 
-- 网址/热点名/WiFi/云控地址/名单写入 NVS，断电不丢。
+- 跳转网址缓存/热点名/WiFi/云控地址/名单/固件地址写入 NVS，断电不丢。
 - **使用权不落盘**：重启后必须重新从云端拉取授权，撤销授权立即生效（安全设计）。
 - 上级 WiFi 连接成功才落盘；密码错误在配网页直接提示，另有「执意保存」按钮。
 
 ### 串口命令（115200）
 
 ```
-SET URL=<url>          改跳转网址        SET STA=<ssid> / SET PASS=<pass>   改上级 WiFi
+SET URL=<url>          应急覆盖跳转网址（云端同步后失效）  SET STA=<ssid> / SET PASS=<pass>   改上级 WiFi
 SET CLOUD=<url>        改云控地址（空=禁用）  SYNC                           立即云控同步
 OTA / OTA=<url>        OTA 升级           SHOW / SCAN / RETRY / LOCK
 LOG=1|0  详细DNS日志    SEED=1|0|?  播种调试   RESET 恢复出厂   REBOOT 重启

@@ -41,7 +41,8 @@
  * 【Web 界面】（连上热点后浏览器打开 192.168.4.1）：
  *   首页 /        ：游戏启动器风格（问候语 / 通往外部世界按钮 / 右上齿轮）
  *   跳转网页 /go  ：解锁 + 302 跳到目标网址（这一步才真正开始放行）
- *   设置   /config：悬浮窗口（基础 / 网络 / 关于本设备），首页右上齿轮直接打开；不在界面展示云控细节
+ *   设置   /config：悬浮窗口（网络 / 关于本设备），首页右上齿轮直接打开；不在界面展示云控细节
+ *   跳转网址由云端 url 字段下发，本地不配置（离线沿用上次缓存）
  *   日志   /logs  ：实时显示串口日志（meta refresh 自动刷新）
  *
  * 【稳定性已修复的历史坑（都保留）】：
@@ -1098,9 +1099,12 @@ void loadConfig() {
     cloudUrl   = prefs.getString("curl",  String(CLOUD_URL_DEFAULT));
     cloudAllow = prefs.getString("call",  "");
     cloudBlock = prefs.getString("cblk",  "");
+    otaUrl     = prefs.getString("fwu",   "");
+    otaVersion = prefs.getString("fwv",   "");
   } else {
     effUrl = TARGET_URL; effAp = AP_SSID; effSta = STA_SSID; effPass = STA_PASS;
     cloudUrl = CLOUD_URL_DEFAULT; cloudAllow = ""; cloudBlock = "";
+    otaUrl = ""; otaVersion = "";
   }
   prefs.end();
   if (!effAp.length()) effAp = AP_SSID;
@@ -1119,12 +1123,16 @@ void saveConfig(const String& u, const String& ap, const String& sta, const Stri
   prefs.end();
   effUrl = u; effAp = ap; effSta = sta; effPass = p; usingSaved = true;
 }
-// 云控拉取成功后单独落盘名单（不触碰 WiFi/网址配置）
+// 云控拉取成功后落盘名单与跳转网址缓存（不触碰 WiFi 配置）
 void saveCloudConfig() {
   prefs.begin("portal", false);
+  prefs.putBool("cfg", true);
+  prefs.putString("url",   effUrl);
   prefs.putString("curl",  cloudUrl);
   prefs.putString("call",  cloudAllow);
   prefs.putString("cblk",  cloudBlock);
+  prefs.putString("fwu",   otaUrl);
+  prefs.putString("fwv",   otaVersion);
   prefs.end();
 }
 void clearConfig() {
@@ -1134,6 +1142,7 @@ void clearConfig() {
   usingSaved = false;
   effUrl = TARGET_URL; effAp = AP_SSID; effSta = STA_SSID; effPass = STA_PASS;
   cloudUrl = CLOUD_URL_DEFAULT; cloudAllow = ""; cloudBlock = "";
+  otaUrl = ""; otaVersion = "";
   publishCloudLists();
 }
 
@@ -1379,25 +1388,21 @@ void probeResponse() {
   web.send(302, "text/plain", "open portal");
 }
 
-// 设置浮窗内容：基础 / 网络 / 关于本设备
+// 设置浮窗内容：网络 / 关于本设备
 String cfgPanel(const String& msg) {
   String b;
   b += F("<div class=\"panel\"><div class=\"ph\"><h1>设置</h1>"
          "<button class=\"x\" type=\"button\" id=\"cx\" aria-label=\"关闭\">×</button></div>"
          "<div class=\"tabs\">"
-         "<a href=\"#basic\" class=\"on\" data-t=\"basic\">基础</a>"
-         "<a href=\"#net\" data-t=\"net\">网络</a>"
+         "<a href=\"#net\" class=\"on\" data-t=\"net\">网络</a>"
          "<a href=\"#about\" data-t=\"about\">关于本设备</a></div><div class=\"pb\">");
   if (msg.length()) { b += F("<div class=\"m\">"); b += htmlEscape(msg); b += F("</div>"); }
 
-  b += F("<div class=\"tab on\" id=\"tab-basic\"><form method=\"post\" action=\"/save\">"
-         "<div class=\"f\"><label>跳转网址</label><input name=\"url\" value=\"");
-  b += htmlEscape(effUrl);
-  b += F("\"></div><div class=\"f\"><label>热点名称</label><input name=\"ap\" value=\"");
+  b += F("<div class=\"tab on\" id=\"tab-net\">"
+         "<form method=\"post\" action=\"/save\"><div class=\"f\"><label>热点名称</label><input name=\"ap\" value=\"");
   b += htmlEscape(effAp);
-  b += F("\"></div><div class=\"btns\"><button class=\"btn\" type=\"submit\">保存</button></div></form></div>");
-
-  b += F("<div class=\"tab\" id=\"tab-net\"><div class=\"kv\">");
+  b += F("\"></div><div class=\"btns\"><button class=\"btn\" type=\"submit\">保存</button></div></form>"
+         "<div class=\"kv\" style=\"margin-top:16px\">");
   b += htmlEscape(effSta.length() ? ("当前上级：" + effSta) : "尚未配置上级 WiFi");
   b += F("</div>");
   if (scanCount > 0) {
@@ -1511,7 +1516,7 @@ void handleWifiSet() {
   b += F("<input type=\"hidden\" name=\"ssid\" value=\""); b += htmlEscape(ssid); b += F("\">");
   b += F("<label>WiFi 密码（开放网络留空）</label><input name=\"pass\" type=\"password\" placeholder=\"输入密码\">");
   b += F("<button class=\"btn\" type=\"submit\">保存并连接</button></form>");
-  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=basic\">返回设置</a>");
+  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=net\">返回设置</a>");
   b += F("<a class=\"btn sec\" href=\"/wifiscan\">重新扫描</a></div></div>");
   b += F("<div class=\"s\">ESP32 只支持 2.4G；若是 5G/双频合一网络会连不上。<br>");
   b += F("<b>只有连接成功才会保存配置</b>；密码错误会直接在本页提示，不会保存错误密码。</div>");
@@ -1528,7 +1533,7 @@ void handleWifiSave() {
     web.sendHeader("Cache-Control", "no-store");
     web.send(400, "text/html; charset=utf-8", pageWrap("参数错误",
       "<div class=\"card\"><p>SSID 或密码含非法字符/超长。</p>"
-      "<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=basic\">返回设置</a></div></div>"));
+      "<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=net\">返回设置</a></div></div>"));
     return;
   }
   // 记录本次尝试；先不开自动重连——密码错时只试一次，不让驱动层每 30s 锤 AP 信标（否则「热点又没了」）
@@ -1582,7 +1587,7 @@ void handleWifiResult() {
     b += F("<p>已连上 <b>"); b += htmlEscape(attemptSsid);
     b += F("</b>，可以上网（L2 直通 "); b += bridgeActive ? F("已启用") : F("未启用，看日志"); b += F("）。</p>");
     b += F("<div class=\"btns\"><a class=\"btn\" href=\"/\">返回首页</a>");
-    b += F("<a class=\"btn sec\" href=\"/?t=basic\">设置</a></div></div>");
+    b += F("<a class=\"btn sec\" href=\"/?t=net\">设置</a></div></div>");
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html; charset=utf-8", pageWrap("连接成功", b));
     return;
@@ -1601,7 +1606,7 @@ void handleWifiResult() {
     b += urlEncode(attemptSsid); b += F("\">返回重试</a>");
     b += F("<a class=\"btn sec\" href=\"/wifiscan\">重新扫描</a>");
     b += F("<a class=\"btn sec\" href=\"/wififorce\">仍要保存此配置</a>");
-    b += F("<a class=\"btn sec\" href=\"/?t=basic\">设置</a></div></div>");
+    b += F("<a class=\"btn sec\" href=\"/?t=net\">设置</a></div></div>");
     b += F("<div class=\"s\">提示：ESP32 只支持 2.4G；5G / 双频合一网络会连不上。密码区分大小写。<br>");
     b += F("若确实无误但仍连不上（如企业网络/特殊加密），可点「仍要保存此配置」先存着，设备会在后台持续重试。</div>");
     web.sendHeader("Cache-Control", "no-store");
@@ -1615,7 +1620,7 @@ void handleWifiResult() {
   b += F("<p>正在连接 <b>"); b += htmlEscape(attemptSsid);
   b += F("</b>，已等待 "); b += String((unsigned)(elapsed / 1000)); b += F(" 秒…</p>");
   b += F("<p class=\"s\">这是 2.4G 网络，ESP32 不支持 5G。请稍候，页面会自动刷新。</p>");
-  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=basic\">取消</a></div></div>");
+  b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/?t=net\">取消</a></div></div>");
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "text/html; charset=utf-8", pageWrap("正在连接", b));
 }
@@ -1648,7 +1653,7 @@ void handleWifiForce() {
   b += F("</b> 的凭据，但当前尚未连上。设备会在后台持续尝试连接。</p>");
   b += F("<p class=\"err\">未连上原因："); b += provFailHint(lastDisconnectReason); b += F("</p>");
   b += F("<div class=\"btns\"><a class=\"btn\" href=\"/\">返回首页</a>");
-  b += F("<a class=\"btn sec\" href=\"/?t=basic\">设置</a>");
+  b += F("<a class=\"btn sec\" href=\"/?t=net\">设置</a>");
   b += F("<a class=\"btn sec\" href=\"/logs\">查看日志</a></div></div>");
   b += F("<div class=\"s\">若密码确实错误，后台重试若干次后会自动停重连以保护热点；可到设置页点「重新连接」再试，配置不会丢。</div>");
   web.sendHeader("Cache-Control", "no-store");
@@ -1692,7 +1697,7 @@ void handleLogs() {
   b += htmlEscape(snap.length() ? snap : String(F("（暂无日志）")));
   b += F("</pre></div>");
   b += F("<div class=\"btns\"><a class=\"btn sec\" href=\"/\">返回首页</a>");
-  b += F("<a class=\"btn sec\" href=\"/?t=basic\">设置</a></div>");
+  b += F("<a class=\"btn sec\" href=\"/?t=net\">设置</a></div>");
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "text/html; charset=utf-8", pageWrap("日志", b));
 }
@@ -2524,21 +2529,20 @@ void setup() {
   web.on("/config", HTTP_GET, []() { handleConfig(""); });
   web.on("/save", HTTP_POST, []() {
     String oldSta = effSta, oldPass = effPass;
-    String u   = web.arg("url"); u.trim();
+    String u   = effUrl;              // 跳转网址只由云端下发，保留缓存不接收表单
     String ap  = web.arg("ap");  ap.trim();
     String sta = web.arg("sta"); sta.trim();
     String p   = web.arg("pass");
     if (!sta.length()) sta = effSta;
     if (!p.length())   p = effPass;
-    if (!validUrl(u) || !safeField(ap, 32) || !safeField(sta, 32) ||
+    if (!safeField(ap, 32) || !safeField(sta, 32) ||
         !safeField(p, 63) || ap.length() == 0) {
-      web.send(400, "text/plain; charset=utf-8",
-               "参数不合法：网址需 http(s)://；热点名不能为空；字段不能含引号/反斜杠/控制字符。");
+      web.send(400, "text/plain; charset=utf-8", "参数不合法");
       return;
     }
     saveConfig(u, ap, sta, p);
     bool wifiChanged = (sta != oldSta || p != oldPass);
-    logf("[CFG] 网页保存 URL=%s AP=%s\n", effUrl.c_str(), effAp.c_str());
+    logf("[CFG] 网页保存 AP=%s\n", effAp.c_str());
     if (wifiChanged) { logf("[CFG] 上级 WiFi 已改，立即重连\n"); forceUplinkRetry(); }
     handleConfig("已保存");
   });
@@ -2584,7 +2588,7 @@ void setup() {
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html; charset=utf-8",
              pageWrap("重启中", "<div class=\"card\"><p>正在重启，约 3 秒后重新连接 WiFi。</p>"
-                      "<p><a href=\"/?t=basic\">返回设置</a></p></div>"));
+                      "<p><a href=\"/?t=net\">返回设置</a></p></div>"));
     delay(300); ESP.restart();
   });
   web.onNotFound([]() {
